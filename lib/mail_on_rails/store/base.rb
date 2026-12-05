@@ -21,8 +21,10 @@ module MailOnRails
 
       # Longest login name looked up as an account. SASL hands over
       # client-chosen bytes of any length; past this they name no mailbox
-      # (RFC 5321 paths stop at 256) and are only ever counted.
-      MAX_LOGIN_LENGTH = 320
+      # (RFC 5321 paths stop at 256) and are only ever counted. Also the
+      # width of a string column on MySQL, so the name fits wherever it is
+      # then stored.
+      MAX_LOGIN_LENGTH = 255
 
       LOGIN_ALLOWLIST_LOCK = Mutex.new
 

@@ -80,6 +80,9 @@ class WithSourceTest < Minitest::Test
   end
 
   test "the Active Record backend logs a throttled SCRAM lookup under the wrapper's source" do
+    # This class does not empty the tables between tests; rows another
+    # suite left behind must not be mistaken for this one's.
+    MailOnRails::Testing::Database.clean!
     wrapped = MailOnRails::Store::WithSource.new(MailOnRails::Store::Base.new, "smtp")
     MailOnRails::AuthThrottle.block_ip!("203.0.113.9", seconds: 600)
 

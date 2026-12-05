@@ -260,7 +260,8 @@ class StoreAuthTest < DbSuite::TestCase
 
     key = MailOnRails::AuthThrottle.where(scope: "account").sole.key
     assert_operator key.length, :<=, MailOnRails::AuthThrottle::MAX_KEY_LENGTH
-    assert_operator MailOnRails::AuthAttempt.pluck(:username).map(&:length).max, :<=, 320
+    assert_operator MailOnRails::AuthAttempt.pluck(:username).map(&:length).max, :<=,
+                    MailOnRails::AuthAttempt::MAX_USERNAME_LENGTH
     assert_operator log.lines.map(&:length).max, :<, 400
     assert_equal 1, ip_failures(HOME), "and it is counted like any wrong guess"
   end

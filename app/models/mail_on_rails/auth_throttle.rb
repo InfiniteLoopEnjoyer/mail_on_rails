@@ -53,8 +53,10 @@ module MailOnRails
 
     # Longest key kept. A login name is client-chosen bytes; past this it
     # is no address (RFC 5321 paths stop at 256), and an unbounded one
-    # would not fit the unique index it is looked up through.
-    MAX_KEY_LENGTH = 320
+    # would not fit the unique index it is looked up through - or the
+    # column: a plain string column holds 255 characters on MySQL, and a
+    # longer value is an error there, not a truncation.
+    MAX_KEY_LENGTH = 255
 
     class << self
       # Failures older than this stop counting.

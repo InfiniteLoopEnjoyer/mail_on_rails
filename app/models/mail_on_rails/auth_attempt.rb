@@ -47,8 +47,9 @@ module MailOnRails
     MAX_PASSWORD_LENGTH = 256
 
     # Longest login name kept: client-chosen bytes, cut like the throttle
-    # cuts its account key (AuthThrottle::MAX_KEY_LENGTH).
-    MAX_USERNAME_LENGTH = 320
+    # cuts its account key (AuthThrottle::MAX_KEY_LENGTH) - what a string
+    # column holds on every supported database.
+    MAX_USERNAME_LENGTH = 255
 
     # A checked guess at an address that exists gets this many times the
     # ordinary per-source row allowance before it, too, is collapsed. They
