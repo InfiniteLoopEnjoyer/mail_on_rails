@@ -34,7 +34,11 @@ require "mail_on_rails/netserv/ip"
 module MailOnRails
   class AuthAttempt < Record
     SOURCES = %w[imap smtp web].freeze
-    OUTCOMES = %w[unknown_account bad_credentials throttled].freeze
+    # The outside_allowlist pair is a login refused for where it came
+    # from (the login_allowed_* settings), with a wrong or a right
+    # password - the second means the password is known outside.
+    OUTCOMES = %w[unknown_account bad_credentials throttled
+                  outside_allowlist outside_allowlist_right_password].freeze
 
     # One address's aggregate inside a range drill-down (range_detail).
     RangeIp = Data.define(:ip, :attempts, :last_seen, :usernames, :sources, :real_account)

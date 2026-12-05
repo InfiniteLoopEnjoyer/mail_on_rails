@@ -47,8 +47,13 @@ module MailOnRails
         def self.empty = new({}.freeze, {}.freeze).freeze
       end
 
-      def initialize(store, ttl: TTL)
-        @store = store.respond_to?(:banned_cidrs) ? store : nil
+      # +list+ and +stamp+ name the store methods read: the ban list by
+      # default; LoginAllowlist reuses the whole snapshot machinery over
+      # a different pair.
+      def initialize(store, ttl: TTL, list: :banned_cidrs, stamp: :banned_cidrs_stamp)
+        @list_method = list
+        @stamp_method = stamp
+        @store = store.respond_to?(list) ? store : nil
         @ttl = ttl
         # Serializes the refreshers (an ops tick and an after_commit may
         # coincide); readers never take it.
@@ -79,6 +84,12 @@ module MailOnRails
         index = @index
         value = addr.to_i
         (addr.ipv4? ? index.v4 : index.v6).any? { |host_bits, networks| networks.include?(value >> host_bits) }
+      end
+
+      # Lock-free like banned?: true while the snapshot holds no network.
+      def empty?
+        index = @index
+        index.v4.empty? && index.v6.empty?
       end
 
       # Immediate reload, bypassing the TTL (and the fingerprint: the
@@ -121,7 +132,7 @@ module MailOnRails
         return if !force && !stamp.nil? && stamp == @stamp
 
         cidrs = begin
-          @store.banned_cidrs
+          @store.public_send(@list_method)
         rescue StandardError
           nil
         end
@@ -144,9 +155,9 @@ module MailOnRails
       # to offer (a memory store, a database error) - nil always means
       # "read the list".
       def store_stamp
-        return nil unless @store.respond_to?(:banned_cidrs_stamp)
+        return nil unless @store.respond_to?(@stamp_method)
 
-        stamp = @store.banned_cidrs_stamp
+        stamp = @store.public_send(@stamp_method)
         stamp.is_a?(Array) ? stamp : nil
       rescue StandardError
         nil

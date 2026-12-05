@@ -12,6 +12,11 @@ module MailOnRails
     validates :key, presence: true, uniqueness: true
 
     after_commit { MailOnRails::Settings.refresh! }
+    # The country list names what CountryNetwork has to hold; fetch the
+    # ranges for it now rather than at the next weekly import. Until the
+    # job has run, a newly listed country simply is not allowed yet (and
+    # a first country restricts nothing - see Store::Base#login_allowed_cidrs).
+    after_commit -> { CountryNetworksRefreshJob.perform_later }, if: -> { key == "login_allowed_countries" }
 
     class << self
       # Everything the DB tier holds, as { key => raw value } - the

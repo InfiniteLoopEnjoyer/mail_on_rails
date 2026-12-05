@@ -170,6 +170,22 @@ automatic ban setting on, strangers decide how long the list is. Any
 value that compares with `==` will do; a store without the method, or a
 non-array result, makes the denylist read the list every time.
 
+### `login_allowed_cidrs()` / `login_allowed_cidrs_stamp()` — optional
+
+The networks a login may come from, as an array of IP/CIDR strings, and
+its fingerprint - the same pair as `banned_cidrs`, read by a
+`Netserv::LoginAllowlist`. Unlike the ban list this is not the
+servers' business: the AR store consults it itself inside
+`authenticate` and `scram_credentials` and fails a login from outside
+whatever the password (a wrong-password result; decoy SCRAM material),
+so the attempt is throttled, logged (`outside_allowlist`, or
+`outside_allowlist_right_password`) and auto-banned like any other
+failure. Nothing is refused at accept. An empty array means "no
+restriction". The AR store returns the imported ranges of the
+`login_allowed_countries` setting plus `login_allowed_networks`, and an
+empty array while the listed countries have no imported ranges. Local
+and private peers, and canary accounts, are never refused.
+
 ### Ops state: `sync_ops_state`, `pending_kicks`, `ack_kick`, `prune_stale_listeners`, `remove_listener` — optional
 
 Each server runs a `Netserv::OpsSync` thread that projects its live

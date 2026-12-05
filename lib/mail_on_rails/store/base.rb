@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mail_on_rails/scram"
+require "mail_on_rails/netserv/login_allowlist"
 
 module MailOnRails
   module Store
@@ -22,6 +23,8 @@ module MailOnRails
       # client-chosen bytes of any length; past this they name no mailbox
       # (RFC 5321 paths stop at 256) and are only ever counted.
       MAX_LOGIN_LENGTH = 320
+
+      LOGIN_ALLOWLIST_LOCK = Mutex.new
 
       # +ip+ is the mail client's address as the edge saw it, used for
       # brute-force throttling (AuthThrottle). It is optional so an edge
@@ -54,6 +57,19 @@ module MailOnRails
       # uncounted.
       # +source+ names the auth surface ("imap"/"smtp") for the attempt log;
       # it only affects what gets recorded, never the verdict.
+      #
+      # A login from outside the login allowlist (the login_allowed_*
+      # settings, see login_refused?) fails whatever the password, with
+      # the answer a wrong password gets. It is deliberately not refused
+      # any earlier: the attempt goes through the throttle, the attempt
+      # log and the automatic ban like every other failure, so the page
+      # keeps showing who is trying and from where. The password is still
+      # checked - a right one from the wrong place is logged as exactly
+      # that, because it means the password is known to someone else (or
+      # the owner is travelling). Since record_auth_failure cannot tell a
+      # canary's failed SCRAM login from any other, a failed login is
+      # labelled "outside" for canary names too; only a canary login that
+      # would succeed is let through.
       def authenticate(email, password, ip: nil, source: nil)
         db do
           name, addressable = login_name(email)
@@ -75,7 +91,13 @@ module MailOnRails
           account = if addressable && !password.include?("\0")
             EmailAccount.authenticate_by(email: name, password: password)
           end
-          if account
+          # A canary account is exempt: it exists to be broken into, and
+          # what the intruder does next is the point of it.
+          if login_refused?(ip) && !account&.honeypot?
+            count_failure(name, ip, source, password: password, counted: true,
+                          outside: account ? :right_password : :wrong_password)
+            account = nil
+          elsif account
             bookkeeping("auth success") do
               AuthThrottle.refund(holds)
               AuthThrottle.clear_account(account.email)
@@ -95,7 +117,8 @@ module MailOnRails
       def record_auth_failure(email, ip: nil, source: nil, reservation: nil)
         db do
           name, = login_name(email)
-          count_failure(name, ip, source, counted: !reservation.nil?)
+          count_failure(name, ip, source, counted: !reservation.nil?,
+                        outside: (:wrong_password if login_refused?(ip)))
           {}
         end
       end
@@ -125,10 +148,27 @@ module MailOnRails
       # runs, and a failing counter or log write must not turn "wrong
       # password" into a store error - the session answers that as a
       # temporary failure and counts it nowhere.
-      def count_failure(email, ip, source, password: nil, counted: false)
+      #
+      # +outside+ marks a login refused for where it came from (the login
+      # allowlist): :right_password when the password would have opened
+      # the mailbox, :wrong_password otherwise (always, for SCRAM - the
+      # store never sees that verdict). Same counting and same ban; the
+      # log row and the ban's note say why. A right password is never
+      # kept in the log: it is a working credential, not a guess.
+      def count_failure(email, ip, source, password: nil, counted: false, outside: nil)
+        outcome = { right_password: "outside_allowlist_right_password", wrong_password: "outside_allowlist" }
+                    .fetch(outside, "bad_credentials")
+        password = nil if outside == :right_password
+        if outside == :right_password
+          MailOnRails.logger.warn("[mail_on_rails] refused a #{source.presence || "mail"} login as " \
+                                  "#{loggable_login(email)} from #{ip}: outside the login allowlist, " \
+                                  "and the password was right")
+        end
         bookkeeping("auth failure count") { AuthThrottle.record_failure(ip: ip, email: email) } unless counted
-        bookkeeping("auth attempt log") { log_attempt(email, ip, source, "bad_credentials", password: password) }
-        bookkeeping("auth auto-ban") { BannedIp.auto_ban_after_failure(ip: ip, email: email, source: source) }
+        bookkeeping("auth attempt log") { log_attempt(email, ip, source, outcome, password: password) }
+        bookkeeping("auth auto-ban") do
+          BannedIp.auto_ban_after_failure(ip: ip, email: email, source: source, outside: !outside.nil?)
+        end
       end
 
       # SCRAM-SHA-256 verifier material for a daemon-side AUTHENTICATE/AUTH
@@ -166,7 +206,12 @@ module MailOnRails
           end
 
           key = AuthThrottle.normalize(name)
+          # From outside the login allowlist every name gets the decoy: the
+          # proof cannot verify, and the failure the session then reports
+          # (record_auth_failure) is logged and banned as one from outside.
+          # (Canary accounts excepted, as in authenticate.)
           account = EmailAccount.find_by(email: key) if addressable
+          account = nil if account && !account.honeypot? && login_refused?(ip)
           material = if account&.scram_salt
             {
               account_id: account.id,
@@ -199,6 +244,42 @@ module MailOnRails
       # but an array (db's error hash) reads as "no fingerprint".
       def banned_cidrs_stamp
         db { BannedIp.pick(Arel.sql("COUNT(*)"), Arel.sql("MAX(id)"), Arel.sql("MAX(updated_at)")) }
+      end
+
+      # The networks a login may come from, as plain CIDR strings, polled
+      # by this store's Netserv::LoginAllowlist (login_refused?): the
+      # imported ranges of the login_allowed_countries plus the
+      # login_allowed_networks. An
+      # empty array means "no restriction" there, and is what this returns
+      # when neither setting is set - and when countries are set but none
+      # of their ranges has been imported yet (a fresh install, a failed
+      # first download): refusing everyone until a job runs would lock the
+      # owner out of their own mailbox. A database problem returns db's
+      # error hash, which keeps the last good list.
+      def login_allowed_cidrs
+        countries = login_allowed_countries
+        networks = Settings[:login_allowed_networks]
+        return [] if countries.empty? && networks.empty?
+
+        db do
+          ranges = countries.empty? ? [] : CountryNetwork.where(country: countries).pluck(:cidr)
+          countries.any? && ranges.empty? ? [] : ranges + networks
+        end
+      end
+
+      # Fingerprint of that list: both settings plus the imported table's
+      # row count, newest id and newest write (a refresh touches every
+      # row). Same contract as banned_cidrs_stamp.
+      def login_allowed_cidrs_stamp
+        countries = login_allowed_countries
+        networks = Settings[:login_allowed_networks]
+        return [ countries, networks ] if countries.empty?
+
+        db do
+          [ countries, networks,
+            *CountryNetwork.where(country: countries)
+                           .pick(Arel.sql("COUNT(*)"), Arel.sql("MAX(id)"), Arel.sql("MAX(updated_at)")) ]
+        end
       end
 
       # Persists one closed connection for the history section of the live
@@ -352,6 +433,27 @@ module MailOnRails
         @decoy_secret ||=
           ActiveSupport::KeyGenerator.new(Rails.application.secret_key_base)
                                      .generate_key("mail_on_rails scram decoy", 32)
+      end
+
+      def login_allowed_countries
+        Settings[:login_allowed_countries].map(&:upcase).uniq.sort
+      end
+
+      # Whether a login from +ip+ is to fail for where it comes from. Asked
+      # on the login path, which already talks to the database, so the
+      # allowlist's snapshot is refreshed right here (at most one read of
+      # its fingerprint per LoginAllowlist::TTL). Anything going wrong
+      # reads as "not refused": the allowlist is a narrowing on top of the
+      # password, and its failure must not lock the mailbox's owner out.
+      def login_refused?(ip)
+        return false if ip.blank?
+
+        list = (LOGIN_ALLOWLIST_LOCK.synchronize { @login_allowlist ||= Netserv::LoginAllowlist.new(self) })
+        list.pull
+        list.refuses?(ip)
+      rescue StandardError => e
+        MailOnRails.logger.error("[mail_on_rails] login allowlist check failed: #{e.class}: #{e.message}")
+        false
       end
 
       def db

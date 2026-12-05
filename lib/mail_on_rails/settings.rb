@@ -597,6 +597,42 @@ module MailOnRails
                   "pruned with the row. Most failures on real addresses are people mistyping, so this stores " \
                   "working credentials for these mailboxes (default off)"
 
+    # -- Where a login may come from ------------------------------------
+    # Enforced when a login is attempted over SMTP or IMAP - see
+    # Store::Base#authenticate and Netserv::LoginAllowlist. Mail arriving
+    # on the MX port and the web UI's own sign-in are never restricted.
+    setting :login_allowed_countries, type: :list, default: [], env: "MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES",
+            scope: :dynamic, category: :auth_bruteforce,
+            validate: lambda { |value|
+              bad = value.reject { |code| code.match?(/\A[A-Za-z]{2}\z/) }
+              raise ArgumentError, "must be two-letter country codes, got #{bad.join(", ")}" if bad.any?
+            },
+            desc: "Two-letter country codes (CA, US, ...) whose addresses may log in over SMTP submission and IMAP. " \
+                  "A login from anywhere else fails as if the password were wrong, whatever the password. It " \
+                  "still counts as a failed login: it is throttled, shown on the auth attempts page as " \
+                  "\"outside allowlist\" (\"right password\" when it would have worked - that password is known " \
+                  "to someone else), and with auth_auto_ban on its address is banned. Incoming mail on port 25 " \
+                  "and the web UI's sign-in are not restricted, but a banned address is refused there too: if " \
+                  "you lock yourself out abroad, change this from another network. A country is where the " \
+                  "address block is registered with the internet registries (refreshed weekly), not always " \
+                  "where its user sits: a VPN, a satellite link or a foreign-registered provider can put you " \
+                  "outside your own country - add such networks to login_allowed_networks. Local and private " \
+                  "source addresses and canary accounts are exempt. Empty = no country restriction (default); " \
+                  "until the listed countries' ranges have been downloaded, nothing is refused"
+    setting :login_allowed_networks, type: :list, default: [], env: "MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS",
+            scope: :dynamic, category: :auth_bruteforce,
+            validate: lambda { |value|
+              value.each do |cidr|
+                IPAddr.new(cidr)
+              rescue IPAddr::Error
+                raise ArgumentError, "must be IP addresses or CIDR ranges, got #{cidr}"
+              end
+            },
+            desc: "Addresses or CIDR ranges that may always log in over SMTP and IMAP, on top of " \
+                  "login_allowed_countries: servers of yours that read a mailbox over IMAP or send through " \
+                  "submission, an office or VPN address. Set on its own (no countries), these are the only " \
+                  "addresses whose logins can succeed"
+
     # -- Log retention --------------------------------------------------
     setting :trash_retention_days, type: :integer, default: 30, min: 1,
             scope: :dynamic, category: :retention,

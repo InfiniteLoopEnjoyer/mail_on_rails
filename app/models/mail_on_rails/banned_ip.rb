@@ -93,12 +93,16 @@ module MailOnRails
       # thread calls this, and the login refusal it follows must never
       # fail on the bookkeeping. Returns the new row, or nil when nothing
       # was banned.
-      def auto_ban_after_failure(ip:, email: nil, source: nil, now: Time.current)
+      #
+      # +outside+ marks a login refused for coming from outside the login
+      # allowlist (Store::Base#authenticate): the same ban on the same
+      # terms, with a note that says so.
+      def auto_ban_after_failure(ip:, email: nil, source: nil, outside: false, now: Time.current)
         return unless auto_ban? && ip.present?
         return if AuthThrottle.ip_failures(ip, now: now) < auto_ban_failures
         return if covering(ip)
 
-        create_auto_ban(ip, source: "auth_failure", note: auto_ban_note(email, source))
+        create_auto_ban(ip, source: "auth_failure", note: auto_ban_note(email, source, outside: outside))
       rescue StandardError => e
         auto_ban_failed(ip, e)
       end
@@ -106,8 +110,11 @@ module MailOnRails
       # "auto: failed imap login as bob@example.test" - the username is
       # attacker-supplied, so it is reduced to printable characters and
       # cut short before it lands on the admin page.
-      def auto_ban_note(email, source)
-        note = "auto: failed #{source.presence || 'mail'} login"
+      # ("auto: imap login from outside the allowlist as ..." when that is
+      # why it failed).
+      def auto_ban_note(email, source, outside: false)
+        surface = source.presence || "mail"
+        note = outside ? "auto: #{surface} login from outside the allowlist" : "auto: failed #{surface} login"
         user = email.to_s.gsub(/[^[:graph:]]/, "")[0, 80]
         note += " as #{user}" unless user.empty?
         note
