@@ -15,7 +15,12 @@ module MailOnRails
   # account. Gone entirely (expunged) = nothing to learn from. A message
   # in a canary (honeypot) account is never learned from, whoever enqueued
   # the job: the classifier is shared by every account, and a decoy's
-  # contents are an intruder's to arrange.
+  # contents are an intruder's to arrange. For the same reason only mail
+  # the mailroom filed is learned from (the row carries its spam score or
+  # sender-auth verdicts; EmailMessage#arrived_through_mailroom?): bytes a
+  # client put there itself, by IMAP APPEND or an import, are whatever
+  # that client chose. JunkFeedback applies the same rule, and the
+  # per-account daily cap, before it enqueues.
   class LearnSpamJob < BaseJob
     class Unavailable < StandardError; end
 
@@ -25,11 +30,16 @@ module MailOnRails
     def perform(message_id, email_object_id, account_id, klass)
       return unless RspamdAnalyzer.learning_enabled?
 
+      # The fallback looks only among copies the mailroom filed: the same
+      # bytes may also sit in the account as an uploaded copy, and that
+      # one proves nothing about where they came from.
       message = EmailMessage.find_by(id: message_id) ||
-                EmailMessage.joins(:mailbox).find_by(email_object_id: email_object_id,
-                                                     mailbox: { email_account_id: account_id })
+                EmailMessage.joins(:mailbox).where(email_object_id: email_object_id,
+                                                   mailbox: { email_account_id: account_id })
+                            .merge(EmailMessage.arrived_through_mailroom).first
       return unless message
       return if message.mailbox.email_account.honeypot?
+      return unless message.arrived_through_mailroom?
 
       case RspamdAnalyzer.learn(message.raw, klass)
       when :ok, :already_learned

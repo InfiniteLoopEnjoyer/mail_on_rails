@@ -87,15 +87,78 @@ module MailOnRails
 
     OPEN_TIMEOUT = 20
     READ_TIMEOUT = 60
-    # Addresses tried per MX host once its name is resolved (vet_targets).
-    # RFC 5321 5.1 wants each address tried; the cap bounds the worst case
-    # to that many open timeouts per host.
-    MAX_ADDRESSES_PER_HOST = 4
+    # MX names tried per attempt, best preference first, and addresses
+    # tried per name once it is resolved (vet_targets). The MX RRset and
+    # the address records behind it are the recipient domain's to write,
+    # and each entry is worth an open timeout: uncapped, a few hundred
+    # names pointing at black holes held one attempt for hours. Real MX
+    # sets are smaller than 8, and RFC 5321 5.1 allows a limit as long as
+    # "at least two addresses" are tried.
+    MAX_MX_HOSTS = 8
+    MAX_ADDRESSES_PER_HOST = 2
+
+    # Wall-clock budget for the SMTP sessions of one attempt, all targets
+    # together. The open and read timeouts above only bound one silence:
+    # a server that sends a continuation line every 59 seconds, or reads
+    # the DATA a byte at a time, never trips them. Five minutes is what
+    # RFC 5321 4.5.3.2 allows one command's reply; the size allowance
+    # keeps a large message deliverable over a slow link (it assumes
+    # 64 KiB/s). The ceiling keeps the longest attempt under
+    # SmtpOutboundMessage::STUCK_AFTER, so a row is only ever reclaimed
+    # from a run that is really gone.
+    SESSION_DEADLINE = 300
+    DEADLINE_BYTES_PER_SECOND = 64 * 1024
+    MAX_SESSION_DEADLINE = 720
+    # QUIT gets a short budget of its own: the message's fate is decided
+    # by then, and nothing the server says in reply changes it.
+    FINISH_TIMEOUT = 10
+
+    # Reply limits (BoundedReplies). RFC 5321 4.5.3.1.5 caps a reply line
+    # at 512 octets; four times that tolerates sloppy servers. The
+    # longest honest multi-line reply is an EHLO capability list of a
+    # couple of dozen lines.
+    MAX_REPLY_LINE_BYTES = 2048
+    MAX_REPLY_LINES = 64
+
+    # Raised into the delivering thread by Timeout when the attempt's
+    # budget runs out. Deliberately not a StandardError: no rescue between
+    # the socket and send_via (net-smtp's, OpenSSL's, ours) may swallow it
+    # and read on.
+    class DeadlineExceeded < Exception; end # rubocop:disable Lint/InheritException
 
     # How one destination host must be spoken to: :dane (with the usable
     # TLSA records), :sts_enforce, or :opportunistic.
     HostPolicy = Struct.new(:mode, :tlsa_records, keyword_init: true)
     Resolved = Struct.new(:hosts, :secure, :fallback, keyword_init: true)
+
+    # Bounds what one SMTP reply may cost. net-smtp reads a reply with an
+    # unlimited readline, in a loop that runs for as long as the server
+    # keeps sending continuation lines: a line with no terminator, or an
+    # endless "220-", grows the buffer at whatever rate the server sends.
+    # Mixed into every client build_smtp makes. The limit is enforced by
+    # net-protocol's readuntil(limit:), which refuses before buffering
+    # more than one read past it.
+    module BoundedReplies
+      private
+
+      def recv_response
+        buf = +""
+        continuations = 0
+        loop do
+          line = @socket.readuntil("\n", limit: MAX_REPLY_LINE_BYTES).chop
+          buf << line << "\n"
+          break unless line[3, 1] == "-"
+
+          continuations += 1
+          if continuations > MAX_REPLY_LINES
+            raise Net::SMTPUnknownError, "reply of more than #{MAX_REPLY_LINES} continuation lines refused"
+          end
+        end
+        Net::SMTP::Response.parse(buf)
+      rescue Net::ReadLimitExceeded
+        raise Net::SMTPUnknownError, "reply line of more than #{MAX_REPLY_LINE_BYTES} bytes refused"
+      end
+    end
 
     # Net::SMTP that DANE-verifies the peer chain right after the TLS
     # handshake, before any SMTP command (or the message) crosses the
@@ -134,6 +197,7 @@ module MailOnRails
       # "TLS-Required: No" trades policy for deliverability (RFC 8689
       # 4.2.1) - unless the envelope carried REQUIRETLS, which wins.
       relaxed = !message.requiretls? && tls_required_no?(message)
+      @deadline = monotonic_now + session_budget(message)
       return deliver_via_smarthost(message) if smarthost
 
       @carrying_report = message.aggregate_report?
@@ -320,12 +384,14 @@ module MailOnRails
     # an address forgoes Happy Eyeballs, and a host whose v6 egress is
     # filtered would otherwise wait out an open timeout per hop. Returns
     # [[host, port, address], ...] plus one skip reason per host that had
-    # no usable address. The smarthost never comes through here - it is
-    # operator configuration, and on a private path by design.
+    # no usable address. Only the first MAX_MX_HOSTS names are looked at
+    # (the caller passes them best preference first). The smarthost never
+    # comes through here - it is operator configuration, and on a private
+    # path by design.
     def vet_targets(hosts)
       targets = []
       skipped = []
-      hosts.each do |(host, port)|
+      hosts.first(MAX_MX_HOSTS).each do |(host, port)|
         addresses = begin
           @dns.a(host) + @dns.aaaa(host)
         rescue MailOnRails::SenderAuth::Dns::TempError => e
@@ -347,6 +413,9 @@ module MailOnRails
       return MtaStsPolicy::NONE unless MailOnRails::Settings[:mta_sts]
 
       MtaStsPolicy.lookup(domain, dns: @dns)
+    rescue MtaStsPolicy::Unresolved => e
+      # The one lookup outcome that must not read as "no policy".
+      raise TransientError, "#{domain}: #{e.message}"
     rescue StandardError => e
       # Policy lookup must never take delivery down with it.
       Rails.logger.error "[mail_on_rails] MTA-STS lookup for #{domain} failed: #{e.class}: #{e.message}"
@@ -385,38 +454,29 @@ module MailOnRails
     # +address+ is the vetted IP to connect to (vet_targets); +host+ stays
     # the name every TLS/DANE check is made against. The smarthost passes
     # no address and is connected by name.
+    #
+    # The session runs against what is left of the attempt's budget
+    # (@deadline, set in deliver). Running out is a TransientError, which
+    # deliver does not rescue: the attempt ends there instead of handing
+    # the next target a fresh allowance. QUIT sits outside the budget
+    # with its own (quietly_finish), so a server that stalls its goodbye
+    # can neither undo an accepted message nor replace the error that
+    # decided a refused one. Everything that reads the database (the
+    # signing key, the HELO name, the VERP account check) happens before
+    # the clock is armed: the deadline is raised into this thread from
+    # outside, and only socket I/O should be what it interrupts.
     def send_via(host, port, message, policy:, auth: {}, address: host)
       data = signed(message)
+      return_path = verp_return_path(message, data)
+      helo = helo_host
       smtp = build_smtp(host, port, policy, address: address)
       smtp.open_timeout = OPEN_TIMEOUT
       smtp.read_timeout = READ_TIMEOUT
-      session = smtp.start(helo: helo_host, **auth)
       begin
-        # RFC 8689 4.2.1: the promise must not be handed to a hop that
-        # cannot carry it onward.
-        if message.requiretls? && !session.capable?("REQUIRETLS")
-          raise RequiretlsUnsupported, "#{host} does not advertise REQUIRETLS"
+        within_deadline(host) do
+          session = smtp.start(helo: helo, **auth)
+          transfer(session, host, message, data, return_path)
         end
-
-        # RFC 6531 3.7.1: an internationalized message only goes to a hop
-        # that advertises SMTPUTF8 - there is no downgrade.
-        if needs_smtputf8?(message) && !session.capable?("SMTPUTF8")
-          raise Smtputf8Unsupported, "#{host} does not advertise SMTPUTF8"
-        end
-
-        # RFC 1870: a message the server has already declared too big
-        # earns its 552 without the transfer (and without burning retries
-        # - the limit will not shrink).
-        limit = Array(session.capabilities["SIZE"]).first.to_i
-        if limit.positive? && data.bytesize > limit
-          raise PermanentError, "#{host}: message (#{data.bytesize} bytes) exceeds the server's "                                 "advertised SIZE limit (#{limit})"
-        end
-
-        propagate_dsn = dsn_requested?(message) && session.capable?("DSN")
-        session.send_message(data, envelope_sender(message, propagate_dsn: propagate_dsn,
-                                                            address: verp_return_path(message, data)),
-                             envelope_recipient(message, propagate_dsn: propagate_dsn))
-        propagate_dsn ? :propagated_dsn : :delivered
       ensure
         quietly_finish(smtp)
       end
@@ -425,6 +485,52 @@ module MailOnRails
       # policy - the server not offering STARTTLS is a policy failure.
       raise TlsPolicyError.new("#{host} does not offer STARTTLS (#{e.message.strip})",
                                result_type: "starttls-not-supported")
+    end
+
+    def transfer(session, host, message, data, return_path)
+      # RFC 8689 4.2.1: the promise must not be handed to a hop that
+      # cannot carry it onward.
+      if message.requiretls? && !session.capable?("REQUIRETLS")
+        raise RequiretlsUnsupported, "#{host} does not advertise REQUIRETLS"
+      end
+
+      # RFC 6531 3.7.1: an internationalized message only goes to a hop
+      # that advertises SMTPUTF8 - there is no downgrade.
+      if needs_smtputf8?(message) && !session.capable?("SMTPUTF8")
+        raise Smtputf8Unsupported, "#{host} does not advertise SMTPUTF8"
+      end
+
+      # RFC 1870: a message the server has already declared too big
+      # earns its 552 without the transfer (and without burning retries
+      # - the limit will not shrink).
+      limit = Array(session.capabilities["SIZE"]).first.to_i
+      if limit.positive? && data.bytesize > limit
+        raise PermanentError, "#{host}: message (#{data.bytesize} bytes) exceeds the server's " \
+                              "advertised SIZE limit (#{limit})"
+      end
+
+      propagate_dsn = dsn_requested?(message) && session.capable?("DSN")
+      session.send_message(data, envelope_sender(message, propagate_dsn: propagate_dsn, address: return_path),
+                           envelope_recipient(message, propagate_dsn: propagate_dsn))
+      propagate_dsn ? :propagated_dsn : :delivered
+    end
+
+    def within_deadline(host, &block)
+      remaining = @deadline ? @deadline - monotonic_now : SESSION_DEADLINE
+      raise TransientError, "#{host}: not tried, the attempt's time budget was already spent" unless remaining.positive?
+
+      Timeout.timeout(remaining, DeadlineExceeded, &block)
+    rescue DeadlineExceeded
+      raise TransientError, "#{host}: SMTP session abandoned, the attempt ran past its time budget"
+    end
+
+    def session_budget(message)
+      allowance = message.data.to_s.bytesize / DEADLINE_BYTES_PER_SECOND
+      [ SESSION_DEADLINE + allowance, MAX_SESSION_DEADLINE ].min
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     # A message needs SMTPUTF8 when its envelope carries non-ASCII, or
@@ -514,9 +620,11 @@ module MailOnRails
     # and retries forever instead of the 550 that names the real problem.
     # By QUIT time the message's fate is already decided (rejected, or
     # accepted - where a cleanup failure must not trigger a re-send), so
-    # cleanup errors are swallowed.
+    # cleanup errors are swallowed - a reply that outlasts FINISH_TIMEOUT
+    # included (Timeout::Error is a StandardError; finish closes the
+    # socket on its way out either way).
     def quietly_finish(smtp)
-      smtp.finish
+      Timeout.timeout(FINISH_TIMEOUT) { smtp.finish }
     rescue StandardError
       nil
     end
@@ -524,8 +632,16 @@ module MailOnRails
     # The socket goes to +address+; certificate hostname verification (and
     # SNI, which net-smtp derives from tls_hostname) and the DANE match
     # are against +host+, the MX name - an IP is never what a certificate
-    # or TLSA record names.
+    # or TLSA record names. The unverified modes pass tls_hostname too:
+    # nothing is checked against it there, but it is what SNI carries,
+    # and a server that picks its certificate by SNI, or refuses a
+    # malformed server name, fails the handshake when handed an IP
+    # literal. Every client reads its replies through BoundedReplies.
     def build_smtp(host, port, policy, address: host)
+      smtp_client(host, port, policy, address).extend(BoundedReplies)
+    end
+
+    def smtp_client(host, port, policy, address)
       case policy.mode
       when :requiretls
         # Same verified-WebPKI STARTTLS as MTA-STS enforce - REQUIRETLS
@@ -536,7 +652,7 @@ module MailOnRails
       when :relaxed
         # "TLS-Required: No": plain opportunistic, bypassing even the
         # smtp_outbound_require_verified_tls upgrade below.
-        Net::SMTP.new(address, port, starttls: :auto, tls_verify: false)
+        Net::SMTP.new(address, port, starttls: :auto, tls_verify: false, tls_hostname: host)
       when :dane
         smtp = DaneSmtp.new(address, port, tls_hostname: host)
         smtp.dane_records = policy.tlsa_records
@@ -557,7 +673,7 @@ module MailOnRails
           smtp.enable_starttls(pkix_ssl_context)
           smtp
         else
-          Net::SMTP.new(address, port, starttls: :auto, tls_verify: false)
+          Net::SMTP.new(address, port, starttls: :auto, tls_verify: false, tls_hostname: host)
         end
       end
     end
@@ -574,10 +690,35 @@ module MailOnRails
     # MTA-STS enforce mode is WebPKI: system trust store, hostname
     # verification against the MX host (SNI is set by net-smtp from
     # tls_hostname).
+    #
+    # The name must be matched by a subjectAltName. OpenSSL falls back to
+    # the subject's CN when a certificate carries no DNS name at all,
+    # which RFC 8461 section 4.1 rules out for MTA-STS (and RFC 6125
+    # deprecates everywhere); requiring the leaf to carry one leaves the
+    # hostname check, which runs first, nothing to fall back to. No
+    # publicly trusted CA has issued a certificate without one in years.
     def pkix_ssl_context
       context = OpenSSL::SSL::SSLContext.new
       context.set_params # VERIFY_PEER + verify_hostname + default cert store
+      context.verify_callback = lambda do |verified, store_context|
+        next verified unless verified && store_context.error_depth.zero?
+        next true if dns_subject_alt_name?(store_context.current_cert)
+
+        store_context.error = OpenSSL::X509::V_ERR_HOSTNAME_MISMATCH
+        false
+      end
       harden(context)
+    end
+
+    # GeneralName's dNSName is context tag 2 (RFC 5280 4.2.1.6). Read from
+    # the DER, not the printed form, which other name types can imitate.
+    def dns_subject_alt_name?(certificate)
+      extension = certificate.extensions.find { |candidate| candidate.oid == "subjectAltName" }
+      return false unless extension
+
+      OpenSSL::ASN1.decode(extension.value_der).value.any? { |name| name.tag == 2 && name.tag_class == :CONTEXT_SPECIFIC }
+    rescue OpenSSL::ASN1::ASN1Error, NoMethodError
+      false
     end
 
     # The same TLS 1.2+ AEAD-only floor the listeners pin (Netserv::Tls

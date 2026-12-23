@@ -2,6 +2,7 @@
 
 require "ipaddr"
 require_relative "dns"
+require_relative "../idn"
 
 module MailOnRails
   module SenderAuth
@@ -177,10 +178,12 @@ module MailOnRails
       end
 
       # PTR names for the client IP that also resolve back to it (forward
-      # confirmation), per RFC 7208 5.5.
+      # confirmation), per RFC 7208 5.5. Hostnames only: a PTR target that
+      # is not one (see Idn.hostname?) is never looked up or compared.
       def validated_ptr_names
         @validated_ptr_names ||= void_tracked { @resolver.ptr(@ip.to_s) }
           .first(MAX_PTR_NAMES)
+          .select { |name| MailOnRails::Idn.hostname?(name) }
           .select { |name| host_addresses(name, count_void: false).any? { |a| IPAddr.new(a) == @ip rescue false } }
           .map(&:downcase)
       end

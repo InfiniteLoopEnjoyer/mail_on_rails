@@ -57,6 +57,15 @@ module MailOnRails
     # stranger still decides how many there are, so it is not unlimited.
     REAL_ADDRESS_CAP_FACTOR = 4
 
+    # Unicode format characters a login name has no business holding:
+    # the zero-width and direction marks (U+200B-200F), the bidirectional
+    # embeddings, overrides and isolates (U+202A-202E, U+2066-2069) and
+    # the byte-order mark. They are not control characters and count as
+    # printable, so the clean-up below let them through - and a name
+    # carrying U+202E displays with its tail reversed on the admin pages
+    # and in a log viewer, spelling something it is not.
+    FORMAT_CHARACTERS = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/
+
     scope :recent, ->(since) { where(occurred_at: since..) }
     scope :against_real_accounts, -> { where(account_exists: true) }
 
@@ -168,10 +177,11 @@ module MailOnRails
       end
 
       # Client-chosen bytes on their way into a column: valid UTF-8, no
-      # control characters (PostgreSQL refuses a NUL outright), bounded.
+      # control characters (PostgreSQL refuses a NUL outright), no format
+      # characters (FORMAT_CHARACTERS), bounded.
       def normalize(username)
         username.to_s.dup.force_encoding(Encoding::UTF_8).scrub("?")
-                .strip.downcase.gsub(/[[:cntrl:]]/, "?")[0, MAX_USERNAME_LENGTH].presence
+                .strip.downcase.gsub(/[[:cntrl:]]/, "?").gsub(FORMAT_CHARACTERS, "?")[0, MAX_USERNAME_LENGTH].presence
       end
 
       # nil unless the operator opted in. SASL hands the listeners raw

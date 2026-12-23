@@ -50,6 +50,15 @@ module MailOnRails
   class AuthThrottle < Record
     IP = "ip"
     ACCOUNT = "account"
+    # The account scope of a sign-in surface that is not mail (the host
+    # app's web login), for a caller that wants its own budget per login:
+    # failures at SMTP and IMAP then never block the web sign-in, and the
+    # other way round. A scope of its own rather than a prefix on the
+    # key: a mail client picks its login name, so any key spelling can be
+    # typed at an IMAP prompt and counted into a block from there, and no
+    # mail login is ever counted in this scope.
+    WEB_ACCOUNT = "web_account"
+    ACCOUNT_SCOPES = [ ACCOUNT, WEB_ACCOUNT ].freeze
 
     # Longest key kept. A login name is client-chosen bytes; past this it
     # is no address (RFC 5321 paths stop at 256), and an unbounded one
@@ -87,8 +96,14 @@ module MailOnRails
       # with evidence of its own (a surface with its own sessions) passes
       # a callable instead of true; it is asked just as lazily, and its
       # raising reads as "unknown" like any failed lookup.
-      def check(ip:, email:, now: Time.current, exempt_known_source: false)
-        blocks = entries_for(ip: ip, email: email).where(blocked_until: now..).to_a
+      #
+      # Either scope can be left out: +email+ nil asks about the source
+      # alone, +ip+ nil about the account alone. +account_scope+ names
+      # which account scope +email+ is a key in (ACCOUNT, the mail
+      # logins', unless the caller keeps its own - see WEB_ACCOUNT); the
+      # same keyword on reserve, record_failure and clear_account.
+      def check(ip:, email:, now: Time.current, exempt_known_source: false, account_scope: ACCOUNT)
+        blocks = entries_for(ip: ip, email: email, account_scope: account_scope).where(blocked_until: now..).to_a
         blocked = standing_block(blocks, ip, email, now, exempt_known_source)
         blocked && verdict(blocked, now)
       end
@@ -102,8 +117,8 @@ module MailOnRails
       # +holds+ back to refund when the credential turns out right, and
       # does nothing more when it turns out wrong: the failure is already
       # counted, once.
-      def reserve(ip:, email:, now: Time.current, exempt_known_source: false)
-        list = targets(ip: ip, email: email)
+      def reserve(ip:, email:, now: Time.current, exempt_known_source: false, account_scope: ACCOUNT)
+        list = targets(ip: ip, email: email, account_scope: account_scope)
         return [ nil, [] ] if list.empty?
 
         rows = list.map do |scope, key, _limit, _block_seconds|
@@ -187,8 +202,8 @@ module MailOnRails
       # Counts one failed credential check against both scopes. Safe to call
       # concurrently: each row is bumped under a row lock, and a lost
       # create race is retried.
-      def record_failure(ip:, email:, now: Time.current)
-        targets(ip: ip, email: email).each do |scope, key, limit, block_seconds|
+      def record_failure(ip:, email:, now: Time.current, account_scope: ACCOUNT)
+        targets(ip: ip, email: email, account_scope: account_scope).each do |scope, key, limit, block_seconds|
           bump(scope, key, limit, block_seconds, now)
         end
         nil
@@ -236,10 +251,10 @@ module MailOnRails
       # left alone on purpose: one lucky guess must not hand an attacker a
       # fresh budget, and the IP limit is set high enough that a legitimate
       # client sharing a NAT never reaches it.
-      def clear_account(email)
+      def clear_account(email, account_scope: ACCOUNT)
         return 0 if email.blank?
 
-        where(scope: ACCOUNT, key: normalize(email)).delete_all
+        where(scope: account_scope!(account_scope), key: normalize(email)).delete_all
       end
 
       # Drops rows whose window has expired and whose block (if any) has
@@ -263,18 +278,28 @@ module MailOnRails
 
       private
 
-      def targets(ip:, email:)
+      def targets(ip:, email:, account_scope: ACCOUNT)
         list = []
         list << [ IP, ip_key(ip), max_failures_per_ip, ip_block_seconds ] if ip.present?
-        list << [ ACCOUNT, normalize(email), max_failures_per_account, account_block_seconds ] if email.present?
+        if email.present?
+          list << [ account_scope!(account_scope), normalize(email), max_failures_per_account, account_block_seconds ]
+        end
         list
+      end
+
+      # Anything else would be a typo that silently counts nowhere a
+      # check ever looks (or in the ip scope, under an account's name).
+      def account_scope!(scope)
+        return scope if ACCOUNT_SCOPES.include?(scope)
+
+        raise ArgumentError, "account_scope must be one of #{ACCOUNT_SCOPES.join(", ")}, got #{scope.inspect}"
       end
 
       # The block that refuses this attempt, or nil: the longest in force,
       # unless the account block is the only one and the source is known.
       def standing_block(blocks, ip, email, now, exempt_known_source)
         return nil if blocks.empty?
-        if exempt_known_source && blocks.all? { |row| row.scope == ACCOUNT } &&
+        if exempt_known_source && blocks.all? { |row| row.scope != IP } &&
            exempt?(exempt_known_source, ip, email, now)
           return nil
         end
@@ -302,10 +327,10 @@ module MailOnRails
         !a.nil? && !b.nil? && (a - b).abs < 1.0
       end
 
-      def entries_for(ip:, email:)
+      def entries_for(ip:, email:, account_scope: ACCOUNT)
         relations = []
         relations << where(scope: IP, key: ip_key(ip)) if ip.present?
-        relations << where(scope: ACCOUNT, key: normalize(email)) if email.present?
+        relations << where(scope: account_scope!(account_scope), key: normalize(email)) if email.present?
         return none if relations.empty?
 
         relations.reduce { |a, b| a.or(b) }

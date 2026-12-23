@@ -255,6 +255,20 @@ module MailOnRails
     VALID_CLAMAV_ADDR_ENV = ->(value) { VALID_CLAMAV_ADDR.call(value, resolve: false) }
     VALID_RSPAMD_ADDR_ENV = ->(value) { VALID_RSPAMD_ADDR.call(value, resolve: false) }
 
+    # Lists of addresses and CIDR ranges (the login allowlist, the
+    # honeypot allowlist): an entry that does not parse is refused in
+    # every tier. The readers skip such an entry, so accepting one would
+    # leave the list silently shorter than what was typed - for an
+    # allowlist that is either "everyone is refused" or "nothing is
+    # exempt", and the page would show neither.
+    VALID_NETWORKS = lambda do |value|
+      value.each do |cidr|
+        IPAddr.new(cidr)
+      rescue IPAddr::Error
+        raise ArgumentError, "must be IP addresses or CIDR ranges, got #{cidr}"
+      end
+    end
+
     # -- SMTP limits ----------------------------------------------------
     #
     # The per-IP caps, lockouts, rates, the send quota and the session
@@ -375,7 +389,8 @@ module MailOnRails
     setting :smtp_arc_trusted_sealers, type: :list, default: [], env: "SMTP_ARC_TRUSTED_SEALERS",
             scope: :dynamic, category: :filtering,
             desc: "ARC sealer domains (RFC 8617) whose intact arc=pass chain overrides a DMARC p=reject " \
-                  "verdict - the mailing-list/forwarder allowlist; empty disables the override"
+                  "verdict - the mailing-list/forwarder allowlist; empty disables the override. The sealer's " \
+                  "own ARC-Authentication-Results must record dmarc=pass for the From domain"
     setting :smtp_rbl_zones, type: :list, default: [], env: "SMTP_RBLS",
             scope: :dynamic, category: :filtering,
             desc: "DNSBL zones checked for unauthenticated senders (empty disables)"
@@ -430,25 +445,40 @@ module MailOnRails
             desc: "Look up and display BIMI brand logos (self-asserted accepted) for inbound senders whose " \
                   "mail passed DMARC under an enforcing policy; logos are fetched once per domain per day, " \
                   "strictly sanitized, and cached (BimiIndicator)"
-    # Only these From: domains are trusted to trigger automated ingestion
-    # of a report delivered to fbl@ / dmarc@ / tls-rpt@ - i.e. to create
+    # Only these reporters are trusted to trigger automated ingestion of a
+    # report delivered to fbl@ / dmarc@ / tls-rpt@ - i.e. to create
     # complaint suppressions or feed the DMARC/TLS-RPT stats. Anyone can
     # mail a well-formed fake report from a DMARC-passing domain; without a
     # reporter allowlist a forged ARF could suppress outbound to a chosen
-    # address (audit H1). A report from a domain not listed here is still
+    # address (audit H1). A report from a sender not listed here is still
     # delivered to the mailbox for inspection - only the automated action
-    # is skipped. Matching is suffix-wise, so "google.com" also trusts
-    # "bounces.google.com". An empty list trusts no reporter (ingests
-    # nothing). Bounce and unsubscribe processing are authenticated by a
-    # signed VERP return-path / token instead and are not gated here.
+    # is skipped.
+    #
+    # An entry with a local part ("staff@hotmail.com") trusts that one
+    # From: address; an entry without one trusts the domain and everything
+    # below it ("google.com" also trusts "bounces.google.com"). A domain
+    # entry is only safe where nobody outside the provider can send from
+    # the domain: the default once listed outlook.com, hotmail.com,
+    # yahoo.com, comcast.net, fastmail.com and mail.ru whole, which
+    # trusted anyone with a free mailbox at any of them, since ordinary
+    # mail from there passes DMARC as well (audit 2026-12-22 M3). The
+    # default now names the reporting hosts and addresses instead:
+    # Google's and Microsoft's corporate domains (aggregate and TLS
+    # reports), Microsoft's JMRP sender, Yahoo's DMARC and complaint
+    # feedback hosts, Mail.ru's corporate domain. An empty list trusts no
+    # reporter (ingests nothing). Bounce and unsubscribe processing are
+    # authenticated by a signed VERP return-path / token instead and are
+    # not gated here.
     setting :report_reporter_allowlist, type: :list,
-            default: %w[google.com microsoft.com outlook.com hotmail.com yahoo.com
-                        comcast.net fastmail.com mail.ru],
+            default: %w[google.com microsoft.com staff@hotmail.com dmarc.yahoo.com
+                        arf.mail.yahoo.com corp.mail.ru],
             env: "MAIL_ON_RAILS_REPORT_REPORTER_ALLOWLIST",
             scope: :dynamic, category: :reporting,
-            desc: "From: domains trusted to trigger fbl@/dmarc@/tls-rpt@ report ingestion (suffix match; " \
-                  "empty trusts none). The report itself must also pass DMARC. Reports from other domains " \
-                  "are still delivered to the mailbox; only the automated action is skipped"
+            desc: "Reporters trusted to trigger fbl@/dmarc@/tls-rpt@ report ingestion. An entry is an exact " \
+                  "From: address (local@domain) or a domain (which also trusts its subdomains); never list a " \
+                  "mailbox provider's consumer domain whole - name the reporter's address. Empty trusts none. " \
+                  "The report itself must also pass DMARC. Reports from anyone else are still delivered to " \
+                  "the mailbox; only the automated action is skipped"
     setting :mailroom_dmarc_enforce, type: :string, default: "enforce", env: "MAILROOM_DMARC_ENFORCE",
             scope: :dynamic, category: :filtering,
             validate: lambda { |value|
@@ -616,22 +646,58 @@ module MailOnRails
                   "you lock yourself out abroad, change this from another network. A country is where the " \
                   "address block is registered with the internet registries (refreshed weekly), not always " \
                   "where its user sits: a VPN, a satellite link or a foreign-registered provider can put you " \
-                  "outside your own country - add such networks to login_allowed_networks. Local and private " \
-                  "source addresses and canary accounts are exempt. Empty = no country restriction (default); " \
-                  "until the listed countries' ranges have been downloaded, nothing is refused"
+                  "outside your own country - add such networks to login_allowed_networks. Loopback " \
+                  "(login_allowlist_exempt_networks) and canary accounts are exempt; private and container " \
+                  "addresses are not. Empty = no country restriction (default). Until the listed countries' " \
+                  "ranges have been downloaded the country part is not in force: with no " \
+                  "login_allowed_networks nothing is refused; with some, only those networks can log in, and " \
+                  "a login from anywhere else fails without being banned (it may well be from a listed " \
+                  "country). An import that would drop a country's ranges to none, or by more than a tenth, " \
+                  "is refused and the previous ranges stay"
     setting :login_allowed_networks, type: :list, default: [], env: "MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS",
-            scope: :dynamic, category: :auth_bruteforce,
-            validate: lambda { |value|
-              value.each do |cidr|
-                IPAddr.new(cidr)
-              rescue IPAddr::Error
-                raise ArgumentError, "must be IP addresses or CIDR ranges, got #{cidr}"
-              end
-            },
+            scope: :dynamic, category: :auth_bruteforce, validate: VALID_NETWORKS,
             desc: "Addresses or CIDR ranges that may always log in over SMTP and IMAP, on top of " \
                   "login_allowed_countries: servers of yours that read a mailbox over IMAP or send through " \
                   "submission, an office or VPN address. Set on its own (no countries), these are the only " \
-                  "addresses whose logins can succeed"
+                  "addresses whose logins can succeed. Private addresses count like any other: a container " \
+                  "or a tunnel endpoint that logs in must be listed"
+    # Loopback only by default. Not every local/private address, as it
+    # once was: that put every neighbour on a private network inside the
+    # allowlist (see Netserv::LoginAllowlist#refuses?).
+    setting :login_allowlist_exempt_networks, type: :list, default: %w[127.0.0.0/8 ::1],
+            env: "MAIL_ON_RAILS_LOGIN_ALLOWLIST_EXEMPT_NETWORKS",
+            scope: :dynamic, category: :auth_bruteforce, validate: VALID_NETWORKS,
+            desc: "Source addresses or CIDR ranges the login allowlist (login_allowed_countries / " \
+                  "login_allowed_networks) never refuses: loopback by default. Private and container-network " \
+                  "addresses are NOT exempt - anything that shares a private network with the mail server " \
+                  "would otherwise count as inside. If the listeners sit behind a proxy or NAT that hides " \
+                  "client addresses (every client arrives as one private address), the allowlist cannot " \
+                  "tell clients apart: list that address here, which lets everyone behind it in, or leave " \
+                  "the allowlist off. A value set here replaces the default, so keep loopback in it if " \
+                  "something on the host logs in. Automatic bans still never cover a local/private address"
+
+    # -- Who the connection caps keep room for --------------------------
+    # See Netserv::KnownSources and ConnLimiter. One pair for SMTP and
+    # IMAP: the caps themselves stay per protocol (smtp_max_conn,
+    # imap_max_conn and the per-IP ones). 20 % and 3 are sized against
+    # those defaults: 80 slots take 27 strangers' addresses to fill where
+    # 10 used to do, 20 kept slots are two devices' worth of IMAP
+    # connections, and 3 at a time is more than one sending MX opens to a
+    # small site.
+    setting :conn_reserve_percent, type: :integer, default: 20, min: 0, max: 90,
+            env: "MAIL_ON_RAILS_CONN_RESERVE_PERCENT", scope: :dynamic, category: :auth_bruteforce,
+            desc: "Share of each listener's connection cap (smtp_max_conn, imap_max_conn), in percent, kept for " \
+                  "sources that logged in successfully within honeypot_collateral_days, are inside " \
+                  "login_allowed_networks, or are local/private addresses. Every other source can only fill " \
+                  "the rest, so strangers holding connections open cannot shut the owner's mail clients out. " \
+                  "A source that only delivered mail in that time counts with the strangers here (0 keeps " \
+                  "nothing back)"
+    setting :max_conn_per_unknown_ip, type: :integer, default: 3, min: 1,
+            env: "MAIL_ON_RAILS_MAX_CONN_PER_UNKNOWN_IP", scope: :dynamic, category: :auth_bruteforce,
+            desc: "Concurrent connections, per protocol, from one address (IPv6: one /64) that has neither " \
+                  "logged in nor delivered mail within honeypot_collateral_days; a source that has gets " \
+                  "smtp_max_conn_per_ip / imap_max_conn_per_ip (which also caps this). A mail client on a " \
+                  "network it has not used before is held to this until its first login lands, a few seconds"
 
     # -- Log retention --------------------------------------------------
     setting :trash_retention_days, type: :integer, default: 30, min: 1,
@@ -654,19 +720,28 @@ module MailOnRails
     setting :ops_stale_after, type: :integer, default: 30, min: 5, max: 3600, env: "MAIL_ON_RAILS_OPS_STALE_AFTER",
             scope: :dynamic, category: :retention,
             desc: "Seconds without a heartbeat before a listener's ops rows are swept as dead"
+    # No floor: 0 is a real choice here ("counters only"). The rows a
+    # zero gives up are display - logins and deliveries always get their
+    # own row, and the idle counts live on the counter rows too.
     setting :conn_log_max_rows_per_ip, type: :integer, default: 50, env: "MAIL_ON_RAILS_CONN_LOG_MAX_ROWS_PER_IP",
             scope: :dynamic, category: :retention,
-            desc: "Closed-connection rows kept per IP before rollup"
+            desc: "Closed-connection rows kept per IP (IPv6: per /64) per rollup window before further ones are " \
+                  "only counted. 0 keeps counters only for connections that neither logged in nor delivered " \
+                  "mail: no individual rows and no captured transcripts for them (idle counting is unaffected)"
     setting :conn_log_rollup_window, type: :integer, default: 3600, min: 1, env: "MAIL_ON_RAILS_CONN_LOG_ROLLUP_WINDOW",
             scope: :dynamic, category: :retention,
             desc: "Rollup window for connection-log pruning, seconds"
     setting :transcript_retention_days, type: :integer, default: 7, min: 1, env: "MAIL_ON_RAILS_TRANSCRIPT_RETENTION_DAYS",
             scope: :dynamic, category: :retention,
             desc: "Days captured session transcripts (smtp/imap_trace_capture) are kept"
-    setting :auth_log_retention_days, type: :integer, default: 30, env: "MAIL_ON_RAILS_AUTH_LOG_RETENTION_DAYS",
+    # min: 1 on both - neither zero is an "off". A 0-day retention has
+    # every prune run empty the attempt log, and a 0-row allowance turns
+    # every attempt into a bare count: the row that says "right password,
+    # from outside the allowlist" is never written.
+    setting :auth_log_retention_days, type: :integer, default: 30, min: 1, env: "MAIL_ON_RAILS_AUTH_LOG_RETENTION_DAYS",
             scope: :dynamic, category: :retention,
             desc: "Days auth-attempt history is kept"
-    setting :auth_log_max_rows_per_ip, type: :integer, default: 50, env: "MAIL_ON_RAILS_AUTH_LOG_MAX_ROWS_PER_IP",
+    setting :auth_log_max_rows_per_ip, type: :integer, default: 50, min: 1, env: "MAIL_ON_RAILS_AUTH_LOG_MAX_ROWS_PER_IP",
             scope: :dynamic, category: :retention,
             desc: "Auth-attempt rows kept per IP (IPv6: per /64) per rollup window before further attempts are " \
                   "only counted; checked guesses at addresses that exist get four times this allowance"
@@ -675,7 +750,9 @@ module MailOnRails
             desc: "Rollup window for auth-log pruning, seconds"
 
     # -- Honeypot -------------------------------------------------------
-    setting :honeypot_retention_days, type: :integer, default: 365, env: "MAIL_ON_RAILS_HONEYPOT_RETENTION_DAYS",
+    # min: 1 - a 0 does not switch the honeypot off (hits are still
+    # recorded and banned), it only has every prune run delete them all.
+    setting :honeypot_retention_days, type: :integer, default: 365, min: 1, env: "MAIL_ON_RAILS_HONEYPOT_RETENTION_DAYS",
             scope: :dynamic, category: :honeypot,
             desc: "Days honeypot events are kept"
     setting :honeypot_block_seconds, type: :integer, default: 3600, min: 1, env: "MAIL_ON_RAILS_HONEYPOT_BLOCK_SECONDS",
@@ -690,8 +767,10 @@ module MailOnRails
                   "address is still let past a temporary block on that account caused by other addresses' " \
                   "failed logins; connection history older than conn_log_retention_days is gone either way)"
     setting :honeypot_allowlist, type: :list, default: [], env: "MAIL_ON_RAILS_HONEYPOT_ALLOWLIST",
-            scope: :dynamic, category: :honeypot,
-            desc: "CIDRs never auto-banned by the honeypot"
+            scope: :dynamic, category: :honeypot, validate: VALID_NETWORKS,
+            desc: "Addresses or CIDR ranges never auto-banned by the honeypot (the probe ban, the idle ban, a " \
+                  "canary's temporary block) and never folded into a wider automatic ban or covered by an " \
+                  "imported DROP entry; failed logins from them are still throttled and, with auth_auto_ban, banned"
     # A stranger sets the honeypot table's growth rate (one probe line, then
     # a session of NOOPs, is a 128 KiB row and a DNS job) - the same reason
     # ClosedConnection and AuthAttempt roll up per address. min: 1 so the
@@ -720,8 +799,11 @@ module MailOnRails
             scope: :dynamic, category: :honeypot,
             desc: "Permanently ban an address that keeps connecting to the mail ports without ever doing " \
                   "mail work - a banner or certificate grab, EHLO and gone, a login port nobody logs in on, " \
-                  "a connection held open in silence (sessions that try to log in, send MAIL FROM or trip " \
-                  "the honeypot are never counted). Decided ten minutes after idle_auto_ban_sessions such " \
+                  "a connection held open in silence. A session that tries to log in, sends MAIL FROM or " \
+                  "trips the honeypot is not counted, unless nothing came of the attempt (a login command " \
+                  "the server refused unchecked, a MAIL FROM with no accepted recipient) and the peer then " \
+                  "held the connection until the server's own timeout closed it. Decided ten minutes after " \
+                  "idle_auto_ban_sessions such " \
                   "connections inside idle_auto_ban_window, and never for: a honeypot-allowlisted or local " \
                   "address, one that logged in or delivered mail within honeypot_collateral_days (open " \
                   "sessions included), or one whose confirmed reverse DNS is under idle_auto_ban_exempt_ptr. " \

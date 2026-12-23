@@ -26,9 +26,10 @@
 #     host than its href gets the real destination stamped next to it (the
 #     classic phishing tell: text says innocent.example, href says otherwise)
 #   - cid: images are inlined as data: URIs from the message's own parts (no
-#     extra requests, works inside the opaque-origin iframe); remote images
-#     are swapped for a transparent pixel unless the reader opted in, since
-#     loading them tells the sender when and where the mail was read
+#     extra requests, works inside the opaque-origin iframe), raster types
+#     only and within a per-message byte budget (INLINE_IMAGE_BUDGET); remote
+#     images are swapped for a transparent pixel unless the reader opted in,
+#     since loading them tells the sender when and where the mail was read
 class EmailHtmlSanitizer
   Result = Data.define(:html, :remote_images, :deceptive_links)
   InlineImage = Data.define(:content_type, :data)
@@ -56,11 +57,47 @@ class EmailHtmlSanitizer
     vspace width
   ].to_set.freeze
 
-  LINK_SCHEMES = /\A(?:https?:|mailto:|tel:)/i
+  # http(s) needs its two slashes: "https:/path" and "https:path" are
+  # relative references to a browser, and inside the srcdoc frame they
+  # resolve against the web UI's own origin - a link into the app itself.
+  LINK_SCHEMES = %r{\A(?:https?://|mailto:|tel:)}i
   REMOTE_IMAGE = %r{\A(?:https?:)?//}i
   DATA_IMAGE = %r{\Adata:image/(?:png|gif|jpe?g|webp|bmp);}i
+  # The same raster types for a cid: part's declared Content-Type - the
+  # type is written into the data: URI, and image/svg+xml in particular
+  # must never be: an SVG is a document, not a picture.
+  INLINE_IMAGE_TYPE = %r{\Aimage/(?:png|gif|jpe?g|webp|bmp)\z}i
+
+  # Decoded image bytes one message may inline, counted per <img> that
+  # references a part - not per part. Every reference is a full base64 copy
+  # in the page (and in the DOM, the serialized fragment, the escaped
+  # srcdoc and the response), so without a budget one 64 kB image named
+  # 2,000 times was a 162 MiB page and a gigabyte of process memory, from
+  # a 122 kB message. 4 MiB (about 5.5 MiB of page) is several full-size
+  # photos or any newsletter's worth of logos; past it an <img> gets the
+  # blocked-image pixel instead, and the image stays available as an
+  # attachment.
+  INLINE_IMAGE_BUDGET = 4 * 1024 * 1024
 
   BLOCKED_PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7".freeze
+
+  # The deceptive-link marker's inline style. The message's own (scrubbed)
+  # stylesheet still applies inside the frame, and "a+span{display:none}"
+  # or a zero font size used to hide the marker; an inline !important
+  # declaration outranks anything a stylesheet can say, so every property
+  # the CSS safelist lets a stylesheet set that could hide, shrink, move
+  # or recolour the text is pinned here. (Inherited values - a parent's
+  # white text or zero font size - are overridden the same way.)
+  DECEPTIVE_MARKER_STYLE = {
+    "display" => "inline", "float" => "none", "color" => "#b91c1c", "background" => "#fff",
+    "font-size" => "13px", "font-weight" => "bold", "font-style" => "normal", "font-variant" => "normal",
+    "line-height" => "normal", "letter-spacing" => "normal", "text-indent" => "0",
+    "text-decoration" => "none", "white-space" => "normal", "direction" => "ltr", "unicode-bidi" => "normal",
+    "width" => "auto", "height" => "auto", "min-width" => "0", "min-height" => "0",
+    "max-width" => "none", "max-height" => "none", "overflow" => "visible",
+    "margin" => "0", "padding" => "0", "border" => "0", "vertical-align" => "baseline",
+    "overflow-wrap" => "anywhere"
+  }.map { |property, value| "#{property}:#{value} !important;" }.join.freeze
 
   # inline_images maps a Content-ID (without angle brackets) to an
   # InlineImage; pass only images the message is vouched for (see
@@ -74,6 +111,8 @@ class EmailHtmlSanitizer
     @allow_remote_images = allow_remote_images
     @remote_images = 0
     @deceptive_links = 0
+    @data_uris = {}
+    @inline_budget = INLINE_IMAGE_BUDGET
   end
 
   def sanitize(html)
@@ -97,10 +136,14 @@ class EmailHtmlSanitizer
   # survives. A style element's media attribute scopes it in HTML, so its
   # rules are wrapped in the equivalent @media to keep that meaning.
   def sanitize_stylesheets(document)
+    # One sanitizer for the whole message: its byte and rule budgets
+    # (EmailCssSanitizer::MAX_BYTES / MAX_RULES) span every <style> block,
+    # so a thousand small blocks cost no more than one large one.
+    sanitizer = EmailCssSanitizer.new
     css = document.css("style").filter_map do |style|
       media = style["media"].to_s.strip
       text = media.empty? ? style.text : "@media #{media} { #{style.text} }"
-      sanitized = EmailCssSanitizer.sanitize(text)
+      sanitized = sanitizer.sanitize(text)
       sanitized unless sanitized.empty?
     end.join("\n")
     css.empty? ? "" : "<style>\n#{css}\n</style>"
@@ -161,8 +204,7 @@ class EmailHtmlSanitizer
     src = element["src"].to_s.strip
     case src
     when /\Acid:/i
-      image = @inline_images[src.sub(/\Acid:/i, "")]
-      image ? element["src"] = data_uri(image) : element.remove
+      inline_image(element, src.sub(/\Acid:/i, ""))
     when REMOTE_IMAGE
       @remote_images += 1
       unless @allow_remote_images
@@ -177,8 +219,27 @@ class EmailHtmlSanitizer
     end
   end
 
-  def data_uri(image)
-    "data:#{image.content_type};base64,#{[ image.data ].pack("m0")}"
+  # A cid: reference becomes the part's data: URI while the message's
+  # inline budget lasts (INLINE_IMAGE_BUDGET, charged per reference), the
+  # blocked-image pixel after that; a reference to no part, or to a part
+  # that is not a raster image, is dropped like any other unusable src.
+  def inline_image(element, cid)
+    image = @inline_images[cid]
+    return element.remove unless image && image.content_type.to_s.match?(INLINE_IMAGE_TYPE)
+
+    size = image.data.to_s.bytesize
+    if size > @inline_budget
+      element["src"] = BLOCKED_PIXEL
+      element["title"] = "Inline image not shown (this message embeds too much image data)"
+    else
+      @inline_budget -= size
+      element["src"] = data_uri(cid, image)
+    end
+  end
+
+  # Built once per part however often the message references it.
+  def data_uri(cid, image)
+    @data_uris[cid] ||= "data:#{image.content_type.downcase};base64,#{[ image.data ].pack("m0")}"
   end
 
   # A link whose visible text reads like a URL is a claim about where it
@@ -196,7 +257,7 @@ class EmailHtmlSanitizer
 
       @deceptive_links += 1
       marker = Nokogiri::XML::Node.new("span", body.document)
-      marker["style"] = "color:#b91c1c;font-weight:bold;overflow-wrap:anywhere;"
+      marker["style"] = DECEPTIVE_MARKER_STYLE
       marker.content = " [actually links to #{link["href"].truncate(200)}]"
       link.add_next_sibling(marker)
     end

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "dkim"
+require_relative "../idn"
 
 module MailOnRails
   module SenderAuth
@@ -22,6 +23,15 @@ module MailOnRails
     #                MAX_INSTANCES
     #   :temperror - a DNS key lookup failed transiently
     #
+    # A :pass also says what the newest sealer vouches for, which is what
+    # an override has to rest on (Result#arc_trusted_pass?):
+    #
+    #   from_signed:    its ARC-Message-Signature covers From
+    #   dmarc_pass_for: the header.from domain its own
+    #                   ARC-Authentication-Results records dmarc=pass
+    #                   for (a hostname, as FromHeader.domain gives one),
+    #                   or nil
+    #
     # Subclasses the DKIM verifier for its RFC 6376 machinery (tag
     # parsing, canonicalization, key retrieval) - ARC borrows all of it.
     class Arc < Dkim
@@ -30,13 +40,14 @@ module MailOnRails
       # work a hostile message can demand.
       MAX_INSTANCES = 10
 
+      # +raw+ is the message, or a RawMessage shared with the DKIM
+      # verifier (same header index, same body digests).
       def evaluate(raw)
         @seal_tags = {}
-        raw = crlf(raw)
-        header_block, _, body = raw.partition("\r\n\r\n")
-        headers = header_block.split(/\r\n(?![ \t])/)
+        message = RawMessage.wrap(raw)
+        headers = message.headers
 
-        sets, structure_error = collect_sets(headers)
+        sets, structure_error = collect_sets(message)
         return { result: :none } if sets.empty? && structure_error.nil?
         return { result: :permerror, detail: structure_error } if structure_error
 
@@ -56,7 +67,7 @@ module MailOnRails
 
         # The newest AMS is the only one that must still verify - older
         # ones are expected to be broken by later forwarding hops.
-        ams = verify_ams(headers, sets[n][:ams], body, n)
+        ams = verify_ams(message, sets[n][:ams], n)
         unless ams[:result] == :pass
           failure = ams[:result] == :temperror ? :temperror : :fail
           return { result: failure, sealer: sealers.last, sealers: sealers,
@@ -74,24 +85,26 @@ module MailOnRails
           end
         end
 
-        { result: :pass, sealer: sealers.last, sealers: sealers }
+        { result: :pass, sealer: sealers.last, sealers: sealers,
+          from_signed: ams[:from_signed], dmarc_pass_for: dmarc_pass_for(headers[sets[n][:aar]]) }
       rescue StandardError => e
         { result: :permerror, detail: "#{e.class}: #{e.message}" }
       end
 
       private
 
+      ROLES = { "arc-authentication-results" => :aar,
+                "arc-message-signature" => :ams,
+                "arc-seal" => :as }.freeze
+
       # Groups the ARC headers by instance: {i => {aar:, ams:, as: index}}.
       # Returns [sets, error]; any structural defect (missing member,
       # duplicate, gap, over-length chain) is terminal per RFC 8617 5.2.
-      def collect_sets(headers)
+      def collect_sets(message)
+        headers = message.headers
         sets = Hash.new { |h, k| h[k] = {} }
-        headers.each_index do |index|
-          role = { "arc-authentication-results" => :aar,
-                   "arc-message-signature" => :ams,
-                   "arc-seal" => :as }[header_name(headers[index]).downcase]
-          next unless role
-
+        located = ROLES.flat_map { |name, role| message.indices(name).map { |index| [ index, role ] } }
+        located.sort_by(&:first).each do |index, role|
           instance = arc_instance(headers[index], role)
           return [ {}, "unparseable i= on #{header_name(headers[index])}" ] unless instance
           return [ {}, "chain longer than #{MAX_INSTANCES} sets" ] if instance > MAX_INSTANCES
@@ -127,19 +140,20 @@ module MailOnRails
       # A DKIM signature in all but name; verified with the inherited
       # machinery, but under ARC's tag rules: no v=, i= is the instance
       # (never an AUID), and From: need not be covered.
-      def verify_ams(headers, index, body, instance)
-        tags = parse_tags(headers[index].split(":", 2).last)
+      def verify_ams(message, index, instance)
+        tags = parse_tags(message.headers[index].split(":", 2).last)
         begin
+          @deadline&.check!
           validate_ams_tags(tags, instance)
           digest, key_type = algorithm(tags["a"])
           header_canon, body_canon = (tags["c"] || "simple/simple").downcase.split("/", 2)
           body_canon ||= "simple"
 
-          canonical_body = canonicalize_body(body, body_canon)
-          bh = [ digest.digest(canonical_body) ].pack("m0")
-          return { result: :fail, detail: "body hash mismatch" } unless bh == tags["bh"].gsub(/\s/, "")
+          unless body_hash(message, body_canon, digest) == tags["bh"].gsub(/\s/, "")
+            return { result: :fail, detail: "body hash mismatch" }
+          end
 
-          data = signed_header_data(headers, index, tags["h"], header_canon)
+          data = signed_header_data(message, index, tags["h"], header_canon)
           key = public_key(tags.except("i"), key_type, digest)
           signature = decode64(tags["b"], "b")
 
@@ -149,9 +163,15 @@ module MailOnRails
             else
               key.verify(digest.new, signature, data)
             end
-          verified ? { result: :pass } : { result: :fail, detail: "signature mismatch" }
+          if verified
+            { result: :pass, from_signed: signed_names(tags["h"]).include?("from") }
+          else
+            { result: :fail, detail: "signature mismatch" }
+          end
         rescue Unusable => e
           { result: :fail, detail: e.message }
+        rescue Deadline::Expired
+          { result: :temperror, detail: "verification deadline exceeded" }
         rescue Dns::TempError
           { result: :temperror, detail: "DNS failure fetching key" }
         rescue OpenSSL::PKey::PKeyError, OpenSSL::OpenSSLError => e
@@ -168,12 +188,70 @@ module MailOnRails
         raise Unusable, "l= body truncation not accepted" if tags["l"]
         # RFC 8617 4.1.2: an AMS covering ARC-Seal headers cannot verify
         # once later seals are added - reject the construction.
-        if tags["h"].downcase.split(":").map(&:strip).any? { |name| name.start_with?("arc-seal") }
+        if signed_names(tags["h"]).any? { |name| name.start_with?("arc-seal") }
           raise Unusable, "h= covers ARC-Seal"
         end
         if tags["x"] && tags["x"] =~ /\A\d+\z/ && Time.now.to_i > tags["x"].to_i
           raise Unusable, "signature expired"
         end
+      end
+
+      # -- ARC-Authentication-Results ----------------------------------------
+      #
+      # The domain this AAR records "dmarc=pass header.from=<domain>" for,
+      # or nil. The seal proves the sealer wrote these bytes, but much of
+      # what it wrote is the message's own (addresses, signing domains,
+      # whatever its comments quote), so this reads the one shape it can
+      # be sure of and nothing else: the RFC 8601 clauses split outside
+      # comments and quoted strings; exactly one dmarc result among them
+      # (two is a result somebody added); that result pass; no quoting in
+      # it; exactly one header.from property, a hostname. Anything else
+      # is "not recorded", and the DMARC reject stands.
+      def dmarc_pass_for(header)
+        clauses = resinfo_clauses(header.split(":", 2).last.to_s.gsub(/\r\n(?=[ \t])/, ""))
+        results = clauses&.select { |clause| clause.match?(/\A\s*dmarc\s*=/i) }
+        return nil unless results&.size == 1
+
+        result = results.first
+        return nil if result.match?(/["\\]/) || !result.match?(/\A\s*dmarc\s*=\s*pass(?=\s|\z)/i)
+
+        domains = result.split(/\s+/).filter_map { |token| token[/\Aheader\.from=(.*)\z/i, 1] }
+        domains.size == 1 ? Idn.hostname(domains.first) : nil
+      end
+
+      # The result clauses of an Authentication-Results value: split on
+      # the semicolons outside comments and quoted strings, comments
+      # replaced by a space, minus the leading "i=N" and authserv-id.
+      # nil when a comment or a quoted string is left open.
+      def resinfo_clauses(value)
+        clauses = [ +"" ]
+        quoted = false
+        escaped = false
+        comment = 0
+
+        value.each_char do |ch|
+          if escaped
+            escaped = false
+            clauses.last << ch if comment.zero?
+          elsif ch == "\\" && (quoted || comment.positive?)
+            escaped = true
+            clauses.last << ch if comment.zero?
+          elsif quoted
+            quoted = false if ch == '"'
+            clauses.last << ch
+          elsif ch == "("
+            clauses.last << " " if comment.zero?
+            comment += 1
+          elsif comment.positive?
+            comment -= 1 if ch == ")"
+          elsif ch == ";"
+            clauses << +""
+          else
+            quoted = true if ch == '"'
+            clauses.last << ch
+          end
+        end
+        quoted || escaped || comment.positive? ? nil : clauses.drop(2)
       end
 
       # -- ARC-Seal ----------------------------------------------------------
@@ -187,6 +265,7 @@ module MailOnRails
           return { result: :fail, detail: "missing #{required}= tag" } if tags[required].to_s.empty?
         end
 
+        @deadline&.check!
         digest, key_type = algorithm(tags["a"])
         scope = (1..instance).flat_map do |k|
           [ :aar, :ams, :as ].map do |role|
@@ -208,6 +287,8 @@ module MailOnRails
         end
       rescue Unusable => e
         { result: :fail, detail: e.message }
+      rescue Deadline::Expired
+        { result: :temperror, detail: "verification deadline exceeded" }
       rescue Dns::TempError
         { result: :temperror, detail: "DNS failure fetching key" }
       rescue OpenSSL::PKey::PKeyError, OpenSSL::OpenSSLError => e

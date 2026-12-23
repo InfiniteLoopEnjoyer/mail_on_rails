@@ -21,7 +21,13 @@ module MailOnRails
     MAX_ADDRESS_LENGTH = 254
     ADDRESS = /\A[^@\s]+@[^@\s]+\.[^@\s]+\z/
 
-    Report = Struct.new(:feedback_type, :user_agent, :complainants, keyword_init: true)
+    # return_paths: the envelope sender(s) the attached original was
+    # delivered under, as the complainant's provider recorded them. One of
+    # our VERP addresses there ties the complaint to a message this server
+    # sent (IngestFblReportJob).
+    MAX_RETURN_PATHS = 3
+
+    Report = Struct.new(:feedback_type, :user_agent, :complainants, :return_paths, keyword_init: true)
 
     def self.parse(raw)
       new(raw).parse
@@ -44,7 +50,8 @@ module MailOnRails
 
       Report.new(feedback_type: field_value(report_fields, "Feedback-Type")&.downcase,
                  user_agent: field_value(report_fields, "User-Agent"),
-                 complainants: complainants)
+                 complainants: complainants,
+                 return_paths: return_paths(original))
     rescue StandardError => e
       Rails.logger.warn "[mail_on_rails] ARF parse failed: #{e.class}: #{e.message}"
       nil
@@ -71,6 +78,12 @@ module MailOnRails
       addresses = Array(original.to) if addresses.empty? && original
       addresses.filter_map { |address| clean_address(address) }
                .uniq.first(MAX_COMPLAINANTS)
+    end
+
+    def return_paths(original)
+      return [] unless original
+
+      header_values(original, "Return-Path").filter_map { |value| clean_address(value) }.uniq.first(MAX_RETURN_PATHS)
     end
 
     # Field values arrive as "user@host" or "<user@host>" (some reporters

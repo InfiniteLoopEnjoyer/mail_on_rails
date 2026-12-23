@@ -276,7 +276,8 @@ module MailOnRails
 
       # Asks each nameserver in turn; first decodable reply wins.
       # Raises TempError once every nameserver has timed out or
-      # errored.
+      # errored - a TCP reply cut short or answering something else
+      # included: that is this server failing, and the next one is asked.
       def exchange(name, typeclass)
         # Unpredictable ids (RFC 5452 section 4.4): Kernel#rand is a
         # seedable PRNG an off-path attacker can model after seeing a
@@ -284,16 +285,30 @@ module MailOnRails
         # DMARC verdict without any signature to catch it.
         id = SecureRandom.random_number(0x10000)
         query = Query.new(id, absolute(name).downcase, typeclass)
-        payload = build_query(id, name, typeclass)
+        payload = encode_query(id, name, typeclass)
         errors = []
         @nameservers.each do |server|
           reply = udp_exchange(server, payload, query)
-          reply = tcp_exchange(server, payload, query) if reply&.tc == 1
-          return reply if reply
+          reply = tcp_exchange(server, payload, query) if reply.tc == 1
+          return reply
+        rescue TempError => e
+          errors << "#{server}: #{e.message}"
         rescue IO::TimeoutError, SystemCallError, SocketError, Resolv::DNS::DecodeError => e
           errors << "#{server}: #{e.class}"
         end
         raise TempError, "DNS lookup failed for #{name} (#{errors.join(", ")})"
+      end
+
+      # The name is the remote party's to choose - an MX target, an SPF
+      # include, a DKIM selector - and one DNS cannot carry (a 64-octet
+      # label, 300 octets in all) raises from Resolv's encoder, where the
+      # validated lookups already answer TempError. Callers rescue that
+      # alone: anything else was an exception loose in a delivery run or
+      # a session. No answer is cached, so this is not "no such name".
+      def encode_query(id, name, typeclass)
+        build_query(id, name, typeclass)
+      rescue StandardError => e
+        raise TempError, "DNS cannot carry the name #{name[0, 80].inspect}: #{e.class}: #{e.message}"
       end
 
       def build_query(id, name, typeclass)
@@ -308,35 +323,58 @@ module MailOnRails
         name.end_with?(".") ? name : "#{name}."
       end
 
+      # Arms +socket+ with what is left until +stop+ (a monotonic clock
+      # reading) before a blocking call. One exchange gets the timeout as
+      # a whole: a socket timeout restarts with every read, so a reply
+      # dripped a byte at a time would never run into it.
+      def arm(socket, stop)
+        left = stop - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise IO::TimeoutError, "DNS exchange timed out" unless left.positive?
+
+        socket.timeout = left # honored by IO and by Scheduler in workers
+      end
+
+      # Reads until the timeout (IO::TimeoutError): a datagram that is
+      # not a response to our exact question (id, QR bit, qname, qtype)
+      # is a stray or spoofed one, not the reply. Giving up after a few
+      # of them let four forged datagrams fail the server ahead of the
+      # real answer.
       def udp_exchange(server, payload, query)
+        stop = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @timeout
         socket = UDPSocket.new(Addrinfo.ip(server).afamily)
-        socket.timeout = @timeout # honored by IO and by Scheduler in workers
         socket.connect(server, @port)
         socket.send(payload, 0)
-        # A few tries: a datagram that is not a response to our exact
-        # question (id, QR bit, qname, qtype) is a stray/spoofed one, not
-        # the reply. Bounded so a flood can't spin this fiber forever.
-        4.times do
+        loop do
+          arm(socket, stop)
           reply = decode(socket.recv(MAX_UDP))
           return reply if query.answered_by?(reply)
         end
-        nil
       ensure
         socket&.close
       end
 
       def tcp_exchange(server, payload, query)
+        stop = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @timeout
         Socket.tcp(server, @port, connect_timeout: @timeout) do |socket|
-          socket.timeout = @timeout
+          arm(socket, stop)
           socket.write([ payload.bytesize ].pack("n") + payload)
-          length = socket.read(2)&.unpack1("n")
-          raise TempError, "DNS TCP reply truncated from #{server}" if length.nil?
-
-          reply = decode(socket.read(length).to_s)
+          length = read_exactly(socket, 2, stop, server).unpack1("n")
+          reply = decode(read_exactly(socket, length, stop, server))
           raise TempError, "DNS TCP reply does not answer our query (#{server})" unless query.answered_by?(reply)
 
           reply
         end
+      end
+
+      def read_exactly(socket, length, stop, server)
+        data = +"".b
+        while data.bytesize < length
+          arm(socket, stop)
+          data << socket.readpartial(length - data.bytesize)
+        end
+        data
+      rescue EOFError
+        raise TempError, "DNS TCP reply truncated from #{server}"
       end
 
       def decode(data)

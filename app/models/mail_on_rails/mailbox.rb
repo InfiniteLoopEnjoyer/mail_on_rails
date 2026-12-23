@@ -54,8 +54,34 @@ module MailOnRails
     validates :name, uniqueness: { scope: :email_account_id }, if: -> { !name_unreadable? && name_problem.nil? }
     validate :inbox_cannot_be_renamed, on: :update
 
-    before_validation on: :create do
-      self.uid_validity ||= Time.current.to_i
+    # UIDVALIDITY (RFC 3501 2.3.1.1): with a mailbox name and a UID it must
+    # name one message forever, so a mailbox created under a name that
+    # existed before needs a value the earlier one never had - and a
+    # greater one. It used to be the creation second: DELETE + CREATE
+    # inside one second handed the new folder the old value with UIDs
+    # starting again at 1, and a client showed its cached bodies for the
+    # new messages. It is now this base plus the row's id. Ids are never
+    # reused and only go up, so no two mailboxes ever share a value,
+    # deleted ones included - which no scheme that looks at the clock and
+    # the rows still present can promise, since a deleted folder leaves
+    # nothing behind to look at.
+    #
+    # The base sits above every value the clock ever gave out (the clock
+    # reaches it in 2033) and leaves 147 million ids under the column's
+    # signed 32-bit ceiling - which the clock itself would have hit in
+    # 2038.
+    UID_VALIDITY_BASE = 2_000_000_000
+
+    # The id is only known once the row is inserted, and the column is NOT
+    # NULL: the row goes in with the base as a placeholder and gets its
+    # real value in the same transaction, before anyone else can see it.
+    # A caller that sets uid_validity itself keeps what it set.
+    before_create do
+      @uid_validity_pending = uid_validity.nil?
+      self.uid_validity = UID_VALIDITY_BASE if @uid_validity_pending
+    end
+    after_create do
+      update_columns(uid_validity: UID_VALIDITY_BASE + id) if @uid_validity_pending
     end
 
     # Turbo broadcasts attach via ActiveSupport.on_load(:mail_on_rails_mailbox).
@@ -63,6 +89,16 @@ module MailOnRails
     # Inbound delivery files new mail into INBOX (EmailAccount#inbox), so the
     # folder must always exist - except when the whole account is going away.
     before_destroy :prevent_inbox_deletion
+
+    # Deleting a folder deletes its messages with delete_all, which runs no
+    # per-message callback - so their bytes never came off the account's
+    # used_bytes, and an account with a quota could be pinned at it with
+    # nothing stored (create a folder, fill it, delete it, repeat). The
+    # total is read before the association's delete (prepend: the
+    # dependent: :delete_all above is itself a before_destroy) and given
+    # back once the rows are gone, in the same transaction.
+    before_destroy :measure_stored_bytes, prepend: true
+    after_destroy :release_stored_bytes
 
     def inbox?
       name == INBOX
@@ -148,6 +184,21 @@ module MailOnRails
 
     def inbox_cannot_be_renamed
       errors.add(:name, "INBOX cannot be renamed") if name_changed? && name_was == INBOX
+    end
+
+    # The mailbox row is locked first: a delivery needs that lock for its
+    # UID (claim_uid!), so none can add a message between the sum and the
+    # delete. Skipped when the whole account is going away - there is no
+    # counter left to correct.
+    def measure_stored_bytes
+      return if destroyed_by_association
+
+      self.class.unscoped.where(id: id).lock.pick(:id)
+      @stored_bytes = email_messages.sum(:size)
+    end
+
+    def release_stored_bytes
+      EmailAccount.release_bytes(email_account_id, @stored_bytes) if @stored_bytes
     end
 
     def prevent_inbox_deletion

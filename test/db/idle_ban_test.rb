@@ -107,6 +107,20 @@ class IdleBanTest < DbSuite::TestCase
     assert_includes MailOnRails::BannedIp::AUTOMATIC_SOURCES, "idle_scanner"
   end
 
+  # M6 (22 Dec): the shapes a session reports when the peer tried something,
+  # nothing came of it, and it then held the slot until a bound of ours
+  # closed the connection (see docs/store_contract.md).
+  test "sessions held open after a login attempt or a MAIL FROM are strikes like any idle one" do
+    enable
+    close(protocol: "imap", idle: "held_after_login_attempt")
+    close(idle: "held_after_mail_from")
+    close(idle: "held_after_mail_from")
+
+    assert_equal 1, enqueued.size
+    decide(reason: "held_after_mail_from")
+    assert_equal [ [ SCANNER, "idle_scanner", "auto: 3 idle sessions in 24h (last: held after mail from on smtp)" ] ], bans
+  end
+
   test "a failed TLS handshake's note says what else looks like that" do
     enable
     3.times { close(idle: "tls_handshake_failed", port: 993, protocol: "imap") }

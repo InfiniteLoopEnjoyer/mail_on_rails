@@ -80,6 +80,28 @@ class TranscriptTest < Minitest::Test
     assert_equal 1, t.to_s.scan(/^=> /).size, "only the real server reply starts an entry"
   end
 
+  # NEL and the Unicode line/paragraph separators break a line in a log
+  # viewer as CR and LF do (audit 2026-12-22 L9); an SMTPUTF8 path or an
+  # IMAP mailbox name can carry them.
+  def test_unicode_line_separators_cannot_forge_another_entry
+    t = MailOnRails::Netserv::Transcript.new
+    t.inbound("MAIL FROM:<a\u0085=> 250 forged@example.test>")
+    t.inbound("SELECT \"x\u2028=> a1 OK forged\u2029tail\"")
+    text = t.to_s
+
+    assert_equal 2, text.split("\n").size
+    refute_match(/[\u0085\u2028\u2029]/, text)
+    assert_includes text, "a\\u0085=> 250 forged"
+    assert_includes text, "x\\u2028=> a1 OK forged\\u2029tail"
+  end
+
+  def test_other_non_ascii_text_is_left_alone
+    t = MailOnRails::Netserv::Transcript.new
+    t.inbound("SELECT \"Entw\u00FCrfe \u2026\"")
+
+    assert_includes t.to_s, "Entw\u00FCrfe \u2026"
+  end
+
   # An attacker embedding a NUL byte (or invalid UTF-8) in a command must not
   # be able to make the PostgreSQL insert of their own honeypot event raise.
   def test_flush_strips_nul_and_scrubs_invalid_utf8

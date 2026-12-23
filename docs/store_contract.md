@@ -117,8 +117,26 @@ would be an unthrottled path around the `authenticate` throttle. Returns
 `{}`.
 
 A store that hands out reservations (see `scram_credentials`) also takes
-`reservation:` here: the exchange was already counted when the material
-was handed out, so it is logged but not counted a second time.
+`reservation:` here. What the reservation already counted (the source's
+scope) is not counted a second time; the account's scope is counted now,
+and the failure is logged and put to the automatic ban once, like any
+other.
+
+**The server reports every reserved exchange that does not end in a
+verified proof**, not only a wrong proof: once `scram_credentials`
+returned a `reservation:` and the server-first message went out, the
+session calls
+
+    record_auth_failure(user, ip:, source:, reservation:)
+
+exactly once (`Store::WithSource` supplies `source:`) when the client
+cancels the exchange (`*`), when the connection ends (EOF, a read
+timeout, the session's deadline or lifetime) before the client-final
+message, and when that message is malformed. It then forgets the
+reservation, so a later teardown does not report it again. An exchange
+nobody finished is a failed login from that source: unreported, it would
+be counted against the source and yet appear in no attempt log and earn
+no ban.
 
 ### `record_auth_success(email, reservation: nil)` — optional
 
@@ -142,9 +160,37 @@ ended abnormally) the payload also carries `transcript:` and
 `SessionTranscript` row. A connection that did no mail work and that the
 peer (not a kick or a shutdown) ended carries `idle:` — the shape it had,
 from the session's `idle_reason` (`silent`, `greeting_only`, `tls_only`,
-`no_transaction`, `no_auth`) or `tls_handshake_failed` for an implicit-TLS
+`no_transaction`, `no_auth`, `held_after_login_attempt`,
+`held_after_mail_from`) or `tls_handshake_failed` for an implicit-TLS
 handshake that never produced a session. The Rails store records it on
 the history row and counts it toward the `idle_auto_ban` setting.
+One more value comes from the SMTP session: `rcpt_probe`, for a
+connection it closed after more than `SmtpServer::MAX_REFUSED_RECIPIENTS`
+refused recipients and that delivered no message.
+
+Trying counts as work, so a session that sent a login command or a MAIL
+FROM is not idle when the peer then goes away. The two `held_*` reasons
+are the exception: the peer tried, nothing came of it, and it then **sat
+on the connection until one of the server's own bounds ended it**. That
+is how every slot of a listener was once held by sessions no automatic
+ban counted. A session reports
+
+- `held_after_login_attempt` when it saw an AUTH / AUTHENTICATE / LOGIN
+  command, the store never adjudicated one (no `authenticate` verdict, no
+  `record_auth_failure` or `record_auth_success` call; a command refused
+  before the store was asked, such as a LOGIN before TLS, is the usual
+  case), nobody is logged in, and the session was ended by a bound;
+- `held_after_mail_from` (SMTP, MX listeners) when it saw MAIL FROM, no
+  RCPT TO was ever accepted on the connection, no message was accepted,
+  and the session was ended by a bound.
+
+"Ended by a bound" is: the read timeout, the STARTTLS handshake timeout,
+the pre-authentication deadline, or the lifetime reaper. The session
+knows the first three; for the last, `Netserv::Server` sets
+`session.reaped = true` (when the session has the writer) before it asks
+for `idle_reason`. A session with an adjudicated login attempt reports
+nil as before: that attempt is the auth throttle's and `auth_auto_ban`'s
+business.
 Optional:
 servers call it behind `respond_to?`, so a store without it (the memory
 stores) simply keeps no history. Best-effort — must never raise into
@@ -170,6 +216,24 @@ automatic ban setting on, strangers decide how long the list is. Any
 value that compares with `==` will do; a store without the method, or a
 non-array result, makes the denylist read the list every time.
 
+### `known_sources()` — optional
+
+The sources the listeners' connection caps keep room for, as
+`{ logins: [...], deliveries: [...] }`: two arrays of throttle keys (the
+address for IPv4, `"<network>/64"` for IPv6). `logins` are sources with
+a successful login within the lookback (`honeypot_collateral_days` in
+the AR store; connection history plus sessions open right now, canary
+accounts aside), `deliveries` those that delivered mail in that time.
+`Netserv::KnownSources` reads it on the OpsSync tick, at most once per
+its TTL, and the accept path's `ConnLimiter` asks it for each peer's
+standing: a login (or `login_allowed_networks`, or a local address) is
+`:trusted` and may use every slot; a delivery alone is `:known` and
+shares the slots not kept back (`conn_reserve_percent`) at the ordinary
+per-address cap; anyone else shares them at `max_conn_per_unknown_ip`.
+Optional: a store without it (the memory stores) leaves every source
+`:trusted`, which is the caps as they were. Any other result (the AR
+store's error hash) keeps the reader's last good lists.
+
 ### `login_allowed_cidrs()` / `login_allowed_cidrs_stamp()` — optional
 
 The networks a login may come from, as an array of IP/CIDR strings, and
@@ -182,9 +246,14 @@ so the attempt is throttled, logged (`outside_allowlist`, or
 `outside_allowlist_right_password`) and auto-banned like any other
 failure. Nothing is refused at accept. An empty array means "no
 restriction". The AR store returns the imported ranges of the
-`login_allowed_countries` setting plus `login_allowed_networks`, and an
-empty array while the listed countries have no imported ranges. Local
-and private peers, and canary accounts, are never refused.
+`login_allowed_countries` setting plus `login_allowed_networks`. While
+the listed countries have no imported ranges they contribute nothing:
+with no networks set the array is empty (nothing refused), with networks
+set those are enforced and a login refused in that state is throttled
+and logged but not put to the automatic ban, since it may be from a
+listed country. The only peers never refused are those in the
+`login_allowlist_exempt_networks` setting (loopback by default; private
+and container addresses are not exempt) and canary accounts.
 
 ### Ops state: `sync_ops_state`, `pending_kicks`, `ack_kick`, `prune_stale_listeners`, `remove_listener` — optional
 
@@ -245,12 +314,22 @@ and a throttled refusal is logged under it. A store may omit the keyword
 (the vendored memory stores do); the wrapper then calls without it.
 
 `reserve: true` (passed only to a store that has `record_auth_success`)
-counts the exchange as a failed attempt before any material is handed
-out, so parallel exchanges each see the others in the throttle's budget.
-The result then carries `reservation:`, an opaque value the server hands
-back through `record_auth_success` when the proof verifies or
-`record_auth_failure` when it does not. An exchange the client abandons
-stays counted.
+counts the exchange as a failed attempt **against its source** before
+any material is handed out, so parallel exchanges from one source each
+see the others in that source's budget. The result then carries
+`reservation:`, an opaque value the server hands back through
+`record_auth_success` when the proof verifies and through
+`record_auth_failure` in every other case (see there: a wrong proof, a
+cancelled exchange, a connection that ends first).
+
+The account's scope is deliberately not counted up front. The verdict is
+the client's to withhold, and a count against the account for exchanges
+nobody finishes would let a couple of addresses keep any mailbox blocked
+for everyone else. It is counted when the failure is reported. An
+exchange that is never reported (the daemon died mid-exchange) therefore
+costs its own source's budget and nothing else; the price is that
+exchanges in flight from different addresses do not see each other in
+the account's budget until their verdicts land.
 
 ### `list_mailboxes(account_id)`
 
@@ -305,6 +384,17 @@ Modseq semantics (RFC 7162 CONDSTORE): every content mutation — delivery,
 flag change, expunge — claims the mailbox's next mod-sequence;
 `highest_modseq` never regresses and is always ≥ every message's
 `modseq`. Per-message modseqs ascend with delivery order.
+
+### `refresh_mailbox(account_id, mailbox_id)` — optional
+
+The same hash as `select_mailbox`, found by id, carrying the mailbox's
+current name; `{ code: :notfound }` once the mailbox is gone or when it
+is not that account's. The session uses it on NOOP, CHECK and each IDLE
+poll, so that a selected mailbox another session renamed is followed
+and one that was deleted ends the session, where a lookup by name could
+hand back a different mailbox created under the old name. A store
+without the call is asked by name and its answer is used only when the
+id still matches.
 
 ### `status(account_id, name)`
 
@@ -439,6 +529,20 @@ ascending; an unknown mailbox or field yields `{ uids: [] }`. The
 memory store compares in Ruby; the app's adapter issues one `where`
 over the `size` / `internal_date` / `created_at` / `email_object_id` /
 `thread_id` columns.
+
+### Bounds on the search and flag calls
+
+`search_text`, `search_header` and `search_meta` may return
+`{ error:, code: :limit }` for a query the store cancelled for running
+too long; the session answers `NO [LIMIT]`. The session sends at most
+`ImapServer::MAX_SEARCH_STORE_KEYS` different store-answered keys per
+command, and never a search string over 1,024 bytes, with a NUL, or
+that is not valid UTF-8.
+
+`store_flags` and `append` return `{ error:, code: :limit }` for a
+write that would take a message past 32 keywords or 1,024 keyword bytes
+in total (system flags do not count); `store_flags` then changes no
+message.
 
 ### `quota(account_id)` — optional
 

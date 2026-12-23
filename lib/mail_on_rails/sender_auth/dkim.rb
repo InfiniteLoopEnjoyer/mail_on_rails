@@ -2,7 +2,9 @@
 
 require "openssl"
 require_relative "dns"
-require_relative "../header_field"
+require_relative "dmarc"
+require_relative "deadline"
+require_relative "raw_message"
 
 module MailOnRails
   module SenderAuth
@@ -18,6 +20,12 @@ module MailOnRails
     #   :temperror - DNS lookup failed transiently
     class Dkim
       MAX_SIGNATURES = 5 # bound work a hostile message can demand
+      # The most header fields one signature may name in h=. Signers list
+      # a dozen or two (twice that when they oversign), and RFC 6376 sets
+      # no limit - so a signature could name a hundred thousand, each one
+      # a lookup and a canonicalized copy. 128 is several times anything
+      # seen in real mail.
+      MAX_SIGNED_HEADERS = 128
       # RFC 8301 section 3.2: verifiers MUST NOT accept RSA keys shorter
       # than 1024 bits - 512-bit moduli have been factored for years, and
       # a forged signature under such a key would still pass DMARC.
@@ -25,47 +33,61 @@ module MailOnRails
 
       class Unusable < StandardError; end
 
-      def initialize(resolver)
+      # +deadline+ (a Deadline) is consulted before each signature; pass
+      # the resolver through Deadline#guard as well to have it consulted
+      # before each key lookup.
+      def initialize(resolver, deadline: nil)
         @resolver = resolver
+        @deadline = deadline
       end
 
-      def verify(raw)
-        raw = crlf(raw)
-        header_block, _, body = raw.partition("\r\n\r\n")
-        headers = header_block.split(/\r\n(?![ \t])/)
+      # +raw+ is the message, or a RawMessage shared with the other
+      # verifiers. Results come back in header order whatever +prefer+ is:
+      # the From domain, whose own signatures are then verified first (see
+      # evaluation_order).
+      def verify(raw, prefer: nil)
+        message = RawMessage.wrap(raw)
+        signatures = message.indices("dkim-signature").first(MAX_SIGNATURES)
+        tags = signatures.to_h { |i| [ i, parse_tags(message.headers[i].split(":", 2).last) ] }
 
-        signatures = headers.each_index.select { |i| header_name(headers[i]).casecmp?("dkim-signature") }
-        signatures.first(MAX_SIGNATURES).map { |i| verify_signature(headers, i, body) }
+        results = evaluation_order(signatures, tags, prefer).to_h do |i|
+          [ i, verify_signature(message, i, tags[i]) ]
+        end
+        signatures.map { |i| results[i] }
       end
 
       private
 
-      BARE_LF = /(?<!\r)\n/
+      # Signatures that could align with the From domain first. Under a
+      # deadline the ones that are not reached read temperror, and DMARC
+      # counts a temperror on a domain that could have aligned as "might
+      # have passed" (its transient_alignment_loss?). In header order a
+      # spoofer would put signatures of its own domain, served by a slow
+      # nameserver, in front of a worthless one naming the victim, and
+      # turn p=reject into a temperror. This way a signature under the
+      # From domain is only ever out of time on that domain's own DNS.
+      def evaluation_order(signatures, tags, prefer)
+        return signatures if prefer.to_s.empty?
 
-      # CRLF-canonical input, without copying a message that already is:
-      # inbound mail arrives CRLF off the wire and the bodies are large.
-      def crlf(raw)
-        raw = raw.to_s
-        raw.match?(BARE_LF) ? raw.gsub(BARE_LF, "\r\n") : raw
+        organization = Dmarc.org_domain(prefer)
+        signatures.partition { |i| Dmarc.org_domain(tags[i]["d"].to_s) == organization }.flatten
       end
 
-      def verify_signature(headers, sig_index, body)
-        tags = parse_tags(headers[sig_index].split(":", 2).last)
+      def verify_signature(message, sig_index, tags)
         result = { domain: tags["d"].to_s.downcase, selector: tags["s"].to_s.downcase }
 
         begin
+          @deadline&.check!
           validate_signature_tags(tags)
           digest, key_type = algorithm(tags["a"])
           header_canon, body_canon = (tags["c"] || "simple/simple").downcase.split("/", 2)
           body_canon ||= "simple"
 
-          canonical_body = canonicalize_body(body, body_canon)
-          bh = [ digest.digest(canonical_body) ].pack("m0")
-          unless bh == tags["bh"].gsub(/\s/, "")
+          unless body_hash(message, body_canon, digest) == tags["bh"].gsub(/\s/, "")
             return result.merge(result: :fail, detail: "body hash mismatch")
           end
 
-          data = signed_header_data(headers, sig_index, tags["h"], header_canon)
+          data = signed_header_data(message, sig_index, tags["h"], header_canon)
           key = public_key(tags, key_type, digest)
           signature = decode64(tags["b"], "b")
 
@@ -78,6 +100,8 @@ module MailOnRails
           verified ? result.merge(result: :pass) : result.merge(result: :fail, detail: "signature mismatch")
         rescue Unusable => e
           result.merge(result: :permerror, detail: e.message)
+        rescue Deadline::Expired
+          result.merge(result: :temperror, detail: "verification deadline exceeded")
         rescue Dns::TempError
           result.merge(result: :temperror, detail: "DNS failure fetching key")
         rescue OpenSSL::PKey::PKeyError, OpenSSL::OpenSSLError => e
@@ -103,8 +127,7 @@ module MailOnRails
           raise Unusable, "missing #{required}= tag" if tags[required].to_s.empty?
         end
 
-        signed = tags["h"].downcase.split(":").map(&:strip)
-        raise Unusable, "From not signed" unless signed.include?("from")
+        raise Unusable, "From not signed" unless signed_names(tags["h"]).include?("from")
 
         # RFC 6376 8.2: l= leaves everything past the hashed prefix
         # unsigned - an attacker appends a phishing MIME part and the
@@ -125,6 +148,16 @@ module MailOnRails
         end
       end
 
+      # The names in h=, lowercased, in the order given.
+      def signed_names(h_tag)
+        names = h_tag.downcase.split(":").map(&:strip)
+        if names.size > MAX_SIGNED_HEADERS
+          raise Unusable, "h= names more than #{MAX_SIGNED_HEADERS} header fields"
+        end
+
+        names
+      end
+
       def algorithm(a_tag)
         case a_tag.to_s.downcase
         when "rsa-sha256" then [ OpenSSL::Digest::SHA256, "rsa" ]
@@ -141,16 +174,50 @@ module MailOnRails
 
       # -- body canonicalization -----------------------------------------------
 
+      # bh= as this message's body gives it. The digest is the message's,
+      # so five signatures and an ARC set hash the body once.
+      def body_hash(message, mode, digest)
+        [ message.body_digest(mode, digest) { |body| canonicalize_body(body, mode) } ].pack("m0")
+      end
+
+      # RFC 6376 3.4.3 / 3.4.4, on the body as one string. Never as an
+      # array of lines: a body of twelve million empty lines is a legal
+      # 24 MiB message, and one String per line of it was 1.8 GB.
       def canonicalize_body(body, mode)
         case mode
         when "simple"
-          body.empty? ? "\r\n" : body.sub(/(\r\n)+\z/, "") + "\r\n"
+          end_with_one_crlf(body, empty: "\r\n")
         when "relaxed"
-          lines = body.split("\r\n", -1).map { |l| l.gsub(/[ \t]+/, " ").sub(/ \z/, "") }
-          lines.pop while lines.any? && lines.last.empty?
-          lines.empty? ? "" : lines.join("\r\n") + "\r\n"
+          # Runs of WSP to one space, then no space at the end of a line
+          # (after the squeeze there is at most one) or of the body.
+          text = body.tr_s(" \t", " ")
+          text.gsub!(" \r\n", "\r\n")
+          text.chomp!(" ")
+          end_with_one_crlf(text, empty: "")
         else
           raise Unusable, "unknown body canonicalization #{mode}"
+        end
+      end
+
+      CRLF = "\r\n"
+      CRLF_BLOCK = (CRLF * 4096).freeze
+
+      # +text+ with the run of CRLFs that ends it reduced to one, or with
+      # one added when it ends without; +empty+ when nothing else is left.
+      # The run is measured a block at a time and then a pair at a time,
+      # by comparison: a regexp anchored at the end is tried from every
+      # CRLF of a body made of them.
+      def end_with_one_crlf(text, empty:)
+        keep = text.bytesize
+        [ CRLF_BLOCK, CRLF ].each do |run|
+          size = run.bytesize
+          keep -= size while keep >= size && text.byteslice(keep - size, size) == run
+        end
+
+        if keep.zero? then empty
+        elsif keep == text.bytesize then text + CRLF
+        elsif keep + 2 == text.bytesize then text
+        else text.byteslice(0, keep + 2)
         end
       end
 
@@ -158,20 +225,22 @@ module MailOnRails
 
       # Builds the signed data: each header named in h= (selected bottom-up
       # per RFC 6376 5.4.2), then the DKIM-Signature itself with b= emptied
-      # and no trailing CRLF.
-      def signed_header_data(headers, sig_index, h_tag, mode)
-        candidates = Hash.new do |hash, name|
-          hash[name] = headers.each_index.select do |i|
-            i != sig_index && header_name(headers[i]).casecmp?(name)
-          end
-        end
-        cursors = Hash.new { |hash, name| hash[name] = candidates[name].size }
+      # and no trailing CRLF. Where each name occurs comes from the
+      # message's one index: scanning the header again for every name made
+      # this names x fields, hours of CPU inside the header size limit.
+      def signed_header_data(message, sig_index, h_tag, mode)
+        headers = message.headers
+        cursors = {}
 
-        data = +""
-        h_tag.split(":").map(&:strip).each do |name|
-          cursors[name] -= 1
-          index = cursors[name] >= 0 ? candidates[name][cursors[name]] : nil
-          data << canonicalize_header(headers[index], mode) if index
+        data = +"".b
+        signed_names(h_tag).each do |name|
+          candidates = message.indices(name)
+          cursor = cursors.fetch(name, candidates.size) - 1
+          # The signature being verified is never one of its own signed
+          # fields; it goes last, below.
+          cursor -= 1 if cursor >= 0 && candidates[cursor] == sig_index
+          cursors[name] = cursor
+          data << canonicalize_header(headers[candidates[cursor]], mode) if cursor >= 0
         end
 
         stripped_sig = headers[sig_index].sub(/(\A|;)([\s]*b[ \t]*=)[^;]*/m, '\1\2')
@@ -196,9 +265,10 @@ module MailOnRails
         end
       end
 
-      # The name as HeaderField reads it for every scanner. Selection is
-      # lenient; canonicalize_header is not, so a header found under a
-      # loose spelling only verifies if it was signed in that spelling.
+      # The name as HeaderField reads it for every scanner (RawMessage
+      # indexes the fields under it). Selection is lenient;
+      # canonicalize_header is not, so a header found under a loose
+      # spelling only verifies if it was signed in that spelling.
       def header_name(line)
         HeaderField.name(line).to_s
       end
@@ -232,7 +302,11 @@ module MailOnRails
         if key_type == "ed25519"
           OpenSSL::PKey.new_raw_public_key("ED25519", der)
         else
-          key = OpenSSL::PKey.read(der)
+          # The empty passphrase is there to be wrong: the bytes are the
+          # sender's, and an encrypted private key in them makes OpenSSL
+          # ask the terminal for a passphrase - with one attached (a
+          # foreground server) the session thread waits on the keyboard.
+          key = OpenSSL::PKey.read(der, "")
           raise Unusable, "key type mismatch" unless key.is_a?(OpenSSL::PKey::RSA)
           raise Unusable, "RSA key too short (#{key.n.num_bits} bits)" if key.n.num_bits < MIN_RSA_BITS
 

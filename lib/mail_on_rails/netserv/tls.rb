@@ -88,12 +88,41 @@ module MailOnRails
           ctx
         end
 
-        # Wraps an accepted plaintext socket in server-side TLS.
-        def accept(raw_socket, ctx)
+        # Wraps an accepted plaintext socket in server-side TLS. +timeout+
+        # is the allowance for the WHOLE handshake, in seconds, measured
+        # on the monotonic clock; past it IO::TimeoutError (an IOError)
+        # is raised and the caller closes the socket. A timeout set on
+        # the socket itself bounds each read, not the exchange: a peer
+        # sending its ClientHello a byte at a time, each inside that
+        # bound, would never be timed out and would hold the thread and
+        # its connection slot for the session lifetime. Without +timeout+
+        # the socket's own timeout, when it has one, is taken as the
+        # total (both sessions set the handshake bound there before
+        # STARTTLS); a socket with neither blocks as before.
+        def accept(raw_socket, ctx, timeout: nil)
           ssl = OpenSSL::SSL::SSLSocket.new(raw_socket, ctx)
           ssl.sync_close = true
-          ssl.accept
+          timeout ||= raw_socket.timeout if raw_socket.respond_to?(:timeout)
+          if timeout
+            accept_within(ssl, raw_socket, timeout)
+          else
+            ssl.accept
+          end
           ssl
+        end
+
+        # The handshake, stepped without blocking so every wait is
+        # measured against one deadline.
+        def accept_within(ssl, io, timeout)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+          loop do
+            wanted = ssl.accept_nonblock(exception: false)
+            return ssl unless wanted == :wait_readable || wanted == :wait_writable
+
+            remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            ready = remaining.positive? && (wanted == :wait_readable ? io.wait_readable(remaining) : io.wait_writable(remaining))
+            raise IO::TimeoutError, "TLS handshake not finished within #{timeout}s" unless ready
+          end
         end
 
         # Fresh self-signed leaf cert + RSA key as PEM strings, for the

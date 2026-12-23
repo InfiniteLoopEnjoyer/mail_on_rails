@@ -2,6 +2,7 @@
 
 require "ipaddr"
 require_relative "dns"
+require_relative "../idn"
 
 module MailOnRails
   module SenderAuth
@@ -24,13 +25,19 @@ module MailOnRails
       # no PTR or none confirms. Raises Dns::TempError when the PTR lookup
       # failed, or when no name confirmed and a forward lookup failed (the
       # answer might have been among the ones we could not get).
+      #
+      # Only names in hostname syntax (Idn.hostname?): a PTR target is any
+      # bytes its owner likes, line feeds and brackets included, and
+      # whoever runs the reverse zone runs a forward zone that confirms
+      # them - so the others are not looked up, let alone returned to be
+      # logged or matched.
       def self.names(ip, resolver: Dns.shared)
         addr = IPAddr.new(ip.to_s)
         addr = addr.native if addr.ipv4_mapped?
         failure = nil
         confirmed = resolver.ptr(addr.to_s).first(MAX_NAMES).filter_map do |name|
           name = name.to_s.downcase.chomp(".")
-          next if name.empty?
+          next unless Idn.hostname?(name)
 
           forward = addr.ipv4? ? resolver.a(name) : resolver.aaaa(name)
           name if forward.any? { |answer| same_address?(answer, addr) }

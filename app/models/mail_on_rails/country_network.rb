@@ -29,6 +29,14 @@ module MailOnRails
     # has over 600,000). A truncated or wrong download must not shrink
     # the ranges of a country to whatever happened to arrive.
     MIN_RECORDS = 100_000
+    # The share of a country's rows one import may take away. Blocks do
+    # move between countries, a handful a week; an import that drops a
+    # tenth of a country (or all of it) is a file that is cut short, in
+    # another format, or not the file - and believing it turns the
+    # owner's next login from home into a failed one, and with
+    # auth_auto_ban into a permanent ban. refresh!(force: true) is for
+    # the day the registries really did that.
+    MAX_SHRINK = 0.10
     # Registry statuses that mean "in use by someone in that country".
     STATUSES = %w[assigned allocated].freeze
     INSERT_BATCH = 1_000
@@ -45,17 +53,32 @@ module MailOnRails
       # Replaces the table with the current ranges of +countries+ and
       # returns how many rows it now holds. Rows of countries no longer
       # wanted go; an empty list empties the table without a download.
-      # Raises (leaving the table alone) on a failed or implausible fetch.
-      def refresh!(countries: wanted_countries, fetch: DEFAULT_FETCH)
+      # Raises FetchError, leaving the table alone, on a failed fetch and
+      # on a file that cannot be believed: one that holds fewer records
+      # than its own summary lines announce, one that knows none of the
+      # wanted codes, and one after which a country that has rows would
+      # have none or have lost more than MAX_SHRINK of them (+force+
+      # skips that last check, for an operator who has looked).
+      #
+      # A wanted code the file does not use at all ("UK" - the registries
+      # say GB) is an error in the log and imports nothing for that code;
+      # the others are imported.
+      def refresh!(countries: wanted_countries, fetch: DEFAULT_FETCH, force: false)
         if countries.empty?
           delete_all
           return 0
         end
 
-        fresh = download(countries, fetch)
-        (countries - fresh.map(&:first).uniq).each do |code|
-          Rails.logger.warn("[mail_on_rails] login_allowed_countries: no address ranges are registered to #{code}")
+        fresh, known_codes = download(countries, fetch)
+        unknown = countries - known_codes
+        unknown.each do |code|
+          MailOnRails.logger.error("[mail_on_rails] login_allowed_countries: #{code} is not a country code the registries " \
+                                   "use (they follow ISO 3166: GB, not UK) - no address is allowed by it")
         end
+        if unknown.size == countries.size
+          raise FetchError, "country ranges from #{SOURCE} know none of #{countries.join(", ")}, keeping the existing rows"
+        end
+        refuse_shrink(fresh, countries) unless force
         replace_with(fresh)
         fresh.size
       end
@@ -158,26 +181,65 @@ module MailOnRails
 
       private
 
-      # [ [ country, cidr ], ... ] for +countries+ from one pass over the
-      # source.
+      # [ [ [ country, cidr ], ... ] for +countries+, every country code
+      # the file uses ] from one pass over the source.
+      #
+      # The file says how long it is: one summary line per record type,
+      #   nro|*|ipv4|*|271885|summary
+      # giving the number of record lines of that type. Both address
+      # types must be announced and no fewer lines than announced may
+      # have arrived, so a file cut short anywhere - above MIN_RECORDS
+      # too - is refused. (More lines than announced are let through: the
+      # check is for a missing tail, and must not start failing over a
+      # counting convention.)
       def download(countries, fetch)
         ranges = Hash.new { |hash, key| hash[key] = [] }
         records = 0
+        announced = {}
+        lines = Hash.new(0)
+        codes = Set.new
         fetch.call(SOURCE) do |line|
           next unless line.include?("|ipv")
 
+          _registry, code, type, _start, value, tail = line.split("|", 7)
+          if code == "*"
+            announced[type] = Integer(value, 10, exception: false) if tail == "summary"
+            next
+          end
+          lines[type] += 1
           country, bits, first, last = parse_line(line)
           next if country.nil?
 
           records += 1
+          codes << country
           ranges[[ country, bits ]] << [ first, last ] if countries.include?(country)
         end
         if records < MIN_RECORDS
           raise FetchError, "country ranges from #{SOURCE} held only #{records} address records, " \
                             "keeping the existing rows"
         end
+        %w[ipv4 ipv6].each do |type|
+          next if announced[type] && lines[type] >= announced[type]
 
-        ranges.sort.flat_map { |(country, bits), list| cidrs_for(list, bits).map { |cidr| [ country, cidr ] } }
+          raise FetchError, "country ranges from #{SOURCE} are incomplete: #{lines[type]} #{type} records where " \
+                            "the file announces #{announced[type] || "none (no summary line)"}, keeping the existing rows"
+        end
+
+        [ ranges.sort.flat_map { |(country, bits), list| cidrs_for(list, bits).map { |cidr| [ country, cidr ] } },
+          codes.to_a ]
+      end
+
+      # Raises when +fresh+ would leave a country that has rows with none,
+      # or with more than MAX_SHRINK of them gone (see there).
+      def refuse_shrink(fresh, countries)
+        incoming = fresh.map(&:first).tally
+        counts.slice(*countries).each do |country, have|
+          now = incoming.fetch(country, 0)
+          next if now >= have * (1 - MAX_SHRINK)
+
+          raise FetchError, "country ranges from #{SOURCE} would cut #{country} from #{have} rows to #{now}, " \
+                            "keeping the existing rows (CountryNetwork.refresh!(force: true) imports it anyway)"
+        end
       end
 
       # Rows that are still right stay (their ids with them); every row

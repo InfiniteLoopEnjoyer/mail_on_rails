@@ -77,12 +77,22 @@ module MailOnRails
       end
 
       # Byte-wise: the line may hold invalid UTF-8 (to_s scrubs at flush
-      # time), which a character regex would refuse to scan.
+      # time), which a character regex would refuse to scan. NEL and the
+      # Unicode line and paragraph separators (matched as their UTF-8
+      # bytes) break a line in a log viewer or a terminal just as CR and
+      # LF do, and an SMTPUTF8 path or a mailbox name may carry them.
+      LINE_BREAK = /\r|\n|\xC2\x85|\xE2\x80[\xA8\xA9]/n
+      LINE_BREAK_ESCAPES = {
+        "\r".b => "\\r", "\n".b => "\\n", "\xC2\x85".b => "\\u0085",
+        "\xE2\x80\xA8".b => "\\u2028", "\xE2\x80\xA9".b => "\\u2029"
+      }.freeze
+      private_constant :LINE_BREAK, :LINE_BREAK_ESCAPES
+
       def flatten(text)
         bytes = text.to_s.b
-        return text.to_s unless bytes.match?(/[\r\n]/n)
+        return text.to_s unless bytes.match?(LINE_BREAK)
 
-        bytes.gsub(/\r|\n/n) { |byte| byte == "\r" ? "\\r" : "\\n" }
+        bytes.gsub(LINE_BREAK, LINE_BREAK_ESCAPES)
       end
 
       # The newest line always stays; fit has made sure it fits.

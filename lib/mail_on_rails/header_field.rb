@@ -33,6 +33,15 @@ module MailOnRails
     # field through a fold, which is WSP to every reader.
     CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/
 
+    # The most header fields a message has any use for. The Mail gem,
+    # which the mailroom and the web UI parse with, reads the first 1,000
+    # and ignores the rest (Mail::Header.maximum_amount: mail 2.9.1,
+    # lib/mail/header.rb line 25, applied at line 95), so past this
+    # number the raw-byte scanners and the reader no longer see the same
+    # message. Real mail carries a few dozen. The SMTP edge refuses more,
+    # next to its byte cap on the block.
+    MAX_FIELDS = 1000
+
     module_function
 
     # Matches a field (one header, folded or unfolded) carrying one of
@@ -66,6 +75,12 @@ module MailOnRails
     # One element per header field, folds left in place.
     def fields(data)
       block(data).split(/\r\n(?![ \t])/)
+    end
+
+    # How many header fields +data+ (CRLF-canonical) has: the size of
+    # #fields, a folded field counting once. Compare with MAX_FIELDS.
+    def count(data)
+      fields(data).size
     end
 
     # True when some header field of +data+ (CRLF-canonical) has a control

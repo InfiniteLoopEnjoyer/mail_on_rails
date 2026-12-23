@@ -288,6 +288,57 @@ class StoreAuthTest < DbSuite::TestCase
     assert_nil store.authenticate(OWNER.ljust(400, "\t"), PASSWORD, ip: HOME)[:account_id]
   end
 
+  # Info (22 Dec): direction overrides and zero-width characters are
+  # printable to a regexp and invisible to a reader.
+  test "bidi and zero-width characters in a login name reach no log line, ban note or attempt row" do
+    ENV["MAIL_ON_RAILS_AUTH_AUTO_BAN"] = "1"
+    evil = "x@y.z\u202Egro.elpmaxe@renwo\u200B\u2066\uFEFF"
+
+    log = captured_log do
+      store.authenticate(evil, "p", ip: "203.0.113.5")
+      3.times { |i| store.authenticate(evil, "p", ip: "203.0.113.#{i + 10}") }
+      assert store.authenticate(evil, "p", ip: "203.0.113.99")[:throttled]
+    end
+
+    hidden = MailOnRails::AuthAttempt::FORMAT_CHARACTERS
+    refute_match hidden, log
+    assert_includes log, "x@y.z?gro.elpmaxe@renwo???"
+    assert_equal [ "x@y.z?gro.elpmaxe@renwo???" ], MailOnRails::AuthAttempt.distinct.pluck(:username)
+    MailOnRails::BannedIp.pluck(:note).each { |note| refute_match hidden, note }
+    assert_includes MailOnRails::BannedIp.pluck(:note), "auto: failed imap login as x@y.zgro.elpmaxe@renwo"
+  end
+
+  # -- L33 (22 Dec): a store error is one bounded line ----------------------
+
+  test "a store error whose message quotes client bytes is logged as one short line and returned the same" do
+    forged = "x\r\nI, [2026-12-22T10:00:00.000000 #1]  INFO -- : [mail_on_rails] IMAP login #{OWNER} (#{HOME})\e[31m\u202E"
+    message = %(value is too big in tsquery: "#{forged}#{'w ' * 500_000}")
+    result = nil
+    stubbed(MailOnRails::AuthThrottle, :check, ->(**) { raise ActiveRecord::StatementInvalid, message }) do
+      log = captured_log { result = store.authenticate(OWNER, PASSWORD, ip: HOME) }
+
+      assert_equal 1, log.lines.size, "one event, one line"
+      assert_operator log.bytesize, :<, 1024
+      refute_match(/[\r\e\u202E]/, log.chomp)
+      assert_includes log, 'store error: ActiveRecord::StatementInvalid: value is too big in tsquery: "x\\r\\nI, [2026'
+      assert_includes log, "\\x1B[31m?"
+      assert_match(/\.\.\. \(1000\d\d\d bytes\)$/, log.chomp)
+    end
+
+    assert_equal :internal, result[:code]
+    assert_operator result[:error].bytesize, :<, 600
+    refute_match(/[\r\n\e]/, result[:error])
+    assert result[:error].start_with?("ActiveRecord::StatementInvalid: value is too big in tsquery")
+  end
+
+  test "an ordinary store error reads as before" do
+    result = stubbed(MailOnRails::AuthThrottle, :check, ->(**) { raise ActiveRecord::ConnectionTimeoutError, "pool timeout" }) do
+      store.authenticate(OWNER, PASSWORD, ip: HOME)
+    end
+
+    assert_equal({ error: "ActiveRecord::ConnectionTimeoutError: pool timeout", code: :internal }, result)
+  end
+
   # -- L11: the verdict survives its bookkeeping ---------------------------
 
   test "a password bcrypt cannot take is a wrong password, not a store error" do
@@ -355,13 +406,62 @@ class StoreAuthTest < DbSuite::TestCase
     assert_nil account_row, "and clears the account"
   end
 
-  test "reserved SCRAM exchanges cannot overshoot the budget, and an unreserved one is unchanged" do
-    3.times { |i| assert store.scram_credentials(OWNER, ip: "203.0.113.#{i + 1}", reserve: true)[:reservation] }
-    assert store.scram_credentials(OWNER, ip: "203.0.113.9", reserve: true)[:throttled]
+  test "reserved SCRAM exchanges cannot overshoot the source's budget, and an unreserved one is unchanged" do
+    ENV["MAIL_ON_RAILS_AUTH_MAX_IP_FAILURES"] = "3"
+    3.times { assert store.scram_credentials(OWNER, ip: "203.0.113.1", reserve: true)[:reservation] }
+    assert store.scram_credentials(OWNER, ip: "203.0.113.1", reserve: true)[:throttled]
 
     plain = store.scram_credentials("other@example.test", ip: HOME)
     assert plain[:salt_base64]
     assert_not plain.key?(:reservation)
     assert_equal 0, ip_failures(HOME)
+  end
+
+  # -- M7 (22 Dec): an exchange nobody finishes costs its source only -------
+
+  test "abandoned SCRAM exchanges from two addresses do not block the account for anyone else" do
+    ENV["MAIL_ON_RAILS_AUTH_MAX_ACCOUNT_FAILURES"] = "10"
+    10.times do |i|
+      assert store.scram_credentials(OWNER, ip: "203.0.113.#{200 + (i % 2)}", reserve: true)[:salt_base64]
+    end
+
+    assert_nil MailOnRails::AuthThrottle.check(ip: "198.51.100.77", email: OWNER), "the account scope is untouched"
+    assert_nil account_row
+    assert_equal [ 5, 5 ], [ ip_failures("203.0.113.200"), ip_failures("203.0.113.201") ], "each source paid for its own"
+    assert store.authenticate(OWNER, PASSWORD, ip: "198.51.100.77")[:account_id], "the owner gets in from a new address"
+  end
+
+  test "a reservation holds the source's scope only, and the reported failure counts the account's once" do
+    creds = store.scram_credentials(OWNER, ip: HOME, reserve: true)
+
+    assert_equal [ "ip" ], creds[:reservation].map(&:first)
+    store.record_auth_failure(OWNER, ip: HOME, reservation: creds[:reservation])
+    assert_equal 1, ip_failures(HOME)
+    assert_equal 1, account_row.failure_count
+  end
+
+  test "an abandoned exchange the session reports is one logged attempt and, with auth_auto_ban, one ban" do
+    ENV["MAIL_ON_RAILS_AUTH_AUTO_BAN"] = "1"
+    attacker = "203.0.113.200"
+    creds = store.scram_credentials(OWNER, ip: attacker, reserve: true)
+    assert_equal 0, MailOnRails::AuthAttempt.count, "nothing is logged until the session reports"
+    assert_equal 0, MailOnRails::BannedIp.count
+
+    # What the session sends on "*", EOF, a timeout or its deadline.
+    assert_equal({}, store.record_auth_failure(OWNER, ip: attacker, reservation: creds[:reservation]))
+
+    assert_equal [ [ attacker, OWNER, "imap", "bad_credentials" ] ],
+                 MailOnRails::AuthAttempt.pluck(:ip, :username, :source, :outcome)
+    assert_equal [ [ attacker, "auth_failure" ] ], MailOnRails::BannedIp.pluck(:cidr, :source)
+    assert_equal 1, ip_failures(attacker), "counted once, by the reservation"
+    assert_equal 1, account_row.failure_count
+  end
+
+  test "a reported failure with no address counts the account and nothing twice" do
+    creds = store.scram_credentials(OWNER, reserve: true)
+    assert_equal [], creds[:reservation]
+
+    store.record_auth_failure(OWNER, reservation: creds[:reservation])
+    assert_equal 1, account_row.failure_count
   end
 end

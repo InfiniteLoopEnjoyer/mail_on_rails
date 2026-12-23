@@ -56,9 +56,7 @@ module MailOnRails
       stack = []
       depth = 0
       parts = 0
-      # Binary view: the regexes are ASCII-only and must not raise on
-      # invalid UTF-8 (raw mail is whatever the wire carried).
-      raw.to_s.b.each_line do |line|
+      each_line(raw) do |line|
         if line.start_with?("--")
           # "--name--" closes a boundary; "--name" opens a part of it. A
           # delimiter of an outer boundary implicitly closes every inner
@@ -89,6 +87,25 @@ module MailOnRails
         end
       end
       Measurement.new(depth: depth, parts: parts)
+    end
+
+    # The message line by line, a line ending at CRLF, at a bare LF, or at
+    # a lone CR. The last one matters because this measure must never see
+    # less structure than a parser downstream: to a reader that takes a
+    # lone CR for a line break, "X: y\rContent-Type: multipart/mixed;
+    # boundary=b" declares a boundary and "text\r--b" opens a part, and a
+    # pass that only split on LF saw neither. Reading more line breaks
+    # than a given parser does can only over-count, which is the safe
+    # side. One pass, no copy of the message: only a physical line that
+    # holds a lone CR is split further.
+    #
+    # Binary view: the regexes are ASCII-only and must not raise on
+    # invalid UTF-8 (raw mail is whatever the wire carried).
+    def each_line(raw, &block)
+      raw.to_s.b.each_line do |physical|
+        line = physical.chomp
+        line.include?("\r") ? line.split("\r").each(&block) : yield(line)
+      end
     end
   end
 end

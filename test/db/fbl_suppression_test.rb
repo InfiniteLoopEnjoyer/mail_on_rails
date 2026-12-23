@@ -152,8 +152,18 @@ class FblSuppressionTest < DbSuite::TestCase
     MailOnRails::Settings.reset!
   end
 
+  # A complaint only counts for an address this server delivered to
+  # (m3_reporter_gate_test.rb covers that gate); these tests are about
+  # the reporter, so the delivery is a given.
+  def delivered_to!(recipient)
+    MailOnRails::SmtpOutboundMessage.create!(mail_from: "sender@example.test", recipient: recipient,
+                                             data: "From: sender@example.test\r\n\r\nhi",
+                                             next_attempt_at: Time.current, status: :sent, sent_at: 1.day.ago)
+  end
+
   test "ingest job suppresses complainants only from a DMARC-passing allowlisted reporter" do
     MailOnRails::Settings.overrides = { report_reporter_allowlist: [ "provider.test" ] }
+    delivered_to!("complainer@remote.test")
 
     # DMARC fail from an allowlisted domain: not a trusted reporter.
     failed = ReportMessage.new(1, ARF_WITH_RCPT_TO, "feedback@provider.test", "fail")
@@ -176,6 +186,7 @@ class FblSuppressionTest < DbSuite::TestCase
 
   test "ingest job trusts a subdomain of an allowlisted reporter" do
     MailOnRails::Settings.overrides = { report_reporter_allowlist: [ "provider.test" ] }
+    delivered_to!("complainer@remote.test")
     message = ReportMessage.new(1, ARF_WITH_RCPT_TO, "fbl@mx1.provider.test", "pass")
     MailOnRails::IngestFblReportJob.new.perform(message)
     assert MailOnRails::SuppressedRecipient.suppressed?("complainer@remote.test")
@@ -183,6 +194,7 @@ class FblSuppressionTest < DbSuite::TestCase
 
   test "an empty allowlist trusts no reporter" do
     MailOnRails::Settings.overrides = { report_reporter_allowlist: [] }
+    delivered_to!("complainer@remote.test")
     message = ReportMessage.new(1, ARF_WITH_RCPT_TO, "feedback@provider.test", "pass")
     MailOnRails::IngestFblReportJob.new.perform(message)
     assert_not MailOnRails::SuppressedRecipient.suppressed?("complainer@remote.test")
@@ -191,6 +203,7 @@ class FblSuppressionTest < DbSuite::TestCase
   test "ingest job never suppresses a hosted-domain address" do
     MailOnRails::Settings.overrides = { report_reporter_allowlist: [ "provider.test" ] }
     MailOnRails::Domain.create!(name: "remote.test")
+    delivered_to!("complainer@remote.test")
     message = ReportMessage.new(3, ARF_WITH_RCPT_TO, "feedback@provider.test", "pass")
 
     MailOnRails::IngestFblReportJob.new.perform(message)

@@ -1,5 +1,6 @@
 require "net/http"
 require "ipaddr"
+require "timeout"
 require "mail_on_rails/sender_auth/dns"
 require "mail_on_rails/netserv/ip"
 
@@ -12,13 +13,20 @@ require "mail_on_rails/netserv/ip"
 # Refreshes are driven by the TXT record's id: a new id (or an expired
 # cache) triggers an HTTPS fetch of
 # https://mta-sts.<domain>/.well-known/mta-sts.txt over verified WebPKI
-# TLS, with no redirects.
+# TLS, with no redirects. An unchanged id fetches nothing, so on its own
+# that would let every policy lapse exactly max_age after it was first
+# seen; RefreshMtaStsPoliciesJob re-fetches each cached policy on a
+# schedule and extends it for as long as the domain keeps publishing it
+# (RFC 8461 section 10.2).
 module MailOnRails
   class MtaStsPolicy < Record
     class FetchError < StandardError; end
     # One address of the policy host could not be connected to at all;
     # fetch_policy_body moves on to the next address before giving up.
     class UnreachableError < FetchError; end
+    # No verdict could be reached and guessing "no policy" would be the
+    # downgrade: the caller defers the delivery (lookup).
+    class Unresolved < StandardError; end
 
     serialize :mx_patterns, coder: JSON
 
@@ -26,6 +34,16 @@ module MailOnRails
     MAX_POLICY_BYTES = 64 * 1024
     MAX_AGE_CAP = 31_557_600 # RFC 8461 section 3.2
     HTTP_TIMEOUT = 10
+    # Bound on one request, connect to last byte. HTTP_TIMEOUT only limits
+    # one silence: a policy host that sends a header line or a body byte
+    # every few seconds held the delivery job for as long as it liked.
+    # RFC 8461 section 3.3 suggests a timeout of the order of a minute; a
+    # policy is a few hundred bytes, so half of that is ample.
+    DEADLINE = 30
+    # Addresses of the policy host tried before giving up. Each
+    # unreachable one costs an open timeout, and how many the name
+    # resolves to is up to whoever owns it.
+    MAX_POLICY_ADDRESSES = 3
 
     # SSRF guard: mta-sts.<domain> is attacker-controlled DNS (anyone we
     # deliver to picks where it points), and the fetch runs on the delivery
@@ -45,12 +63,22 @@ module MailOnRails
     def self.lookup(domain, dns: MailOnRails::SenderAuth::Dns.shared)
       domain = domain.to_s.downcase
       cached = find_by(domain: domain)
-      cached = nil if cached&.expired?
+      lapsed = cached if cached&.expired?
+      cached = nil if lapsed
 
       begin
         txt_id = published_id(domain, dns)
-      rescue MailOnRails::SenderAuth::Dns::TempError
+      rescue MailOnRails::SenderAuth::Dns::TempError => e
         # Resolver trouble: whatever is validly cached stays in force.
+        # With nothing valid left of a policy that demanded TLS, a lookup
+        # that merely failed is no evidence the policy is gone - and
+        # making this lookup time out at the moment of expiry is cheaper
+        # for someone on the path than forging an answer. Not knowing,
+        # the delivery waits for a lookup that works.
+        if lapsed&.enforce?
+          raise Unresolved, "its MTA-STS enforce policy has expired and the _mta-sts lookup failed (#{e.message})"
+        end
+
         return Lookup.new(policy: cached, fetch_error: false)
       end
 
@@ -83,6 +111,22 @@ module MailOnRails
       policy
     end
 
+    # The scheduled re-fetch (RefreshMtaStsPoliciesJob): asks the policy
+    # host directly, without consulting the TXT record, and takes what it
+    # serves now - which restarts max_age. The HTTPS answer is the
+    # authenticated half of MTA-STS, so someone who can only tamper with
+    # DNS can no longer wait for a cached policy to run out; they would
+    # have to keep the policy host unreachable for a whole max_age. The
+    # stored id stays: if the content changed, the TXT id did too, and
+    # the next delivery's lookup fetches again. Raises FetchError when
+    # the host does not serve a valid policy; the row is then left as it
+    # was, to expire on its own schedule.
+    def revalidate!
+      fields = self.class.parse(self.class.fetch_policy_body(domain))
+      update!(mode: fields[:mode], max_age: fields[:max_age], mx_patterns: fields[:mx], fetched_at: Time.current)
+      self
+    end
+
     # Tries the policy host's addresses in resolver order (IPv6 first on a
     # dual-stack worker) and moves to the next only when the address itself
     # is unreachable - a refused/unrouted/timed-out connect - so one broken
@@ -92,7 +136,7 @@ module MailOnRails
     def self.fetch_policy_body(domain)
       host = "mta-sts.#{domain}"
       unreachable = nil
-      routable_policy_ips(host).each do |address|
+      routable_policy_ips(host).first(MAX_POLICY_ADDRESSES).each do |address|
         return fetch_policy_body_from(host, address)
       rescue UnreachableError => e
         unreachable = e
@@ -111,18 +155,23 @@ module MailOnRails
       http.open_timeout = HTTP_TIMEOUT
       http.read_timeout = HTTP_TIMEOUT
       http.max_retries = 0
+      # The body cap below never sees the status line or the headers,
+      # which Net::HTTP reads without any limit of its own.
+      HttpReadCap.apply(http, MAX_POLICY_BYTES + HttpReadCap::HEADER_BYTES)
       body = +""
-      http.request_get("/.well-known/mta-sts.txt") do |response|
-        raise FetchError, "HTTP #{response.code}" unless response.is_a?(Net::HTTPOK)
+      Timeout.timeout(DEADLINE) do
+        http.request_get("/.well-known/mta-sts.txt") do |response|
+          raise FetchError, "HTTP #{response.code}" unless response.is_a?(Net::HTTPOK)
 
-        # Stream and cap: Net::HTTP#get would buffer the whole body before any
-        # size check, so a hostile mta-sts.<domain> - an attacker's own
-        # recipient domain, valid cert and all - could stream gigabytes into a
-        # delivery worker before the MAX_POLICY_BYTES gate ever ran. Reading in
-        # chunks lets us abort the moment the cap is crossed.
-        response.read_body do |chunk|
-          body << chunk
-          raise FetchError, "policy body too large" if body.bytesize > MAX_POLICY_BYTES
+          # Stream and cap: Net::HTTP#get would buffer the whole body before any
+          # size check, so a hostile mta-sts.<domain> - an attacker's own
+          # recipient domain, valid cert and all - could stream gigabytes into a
+          # delivery worker before the MAX_POLICY_BYTES gate ever ran. Reading in
+          # chunks lets us abort the moment the cap is crossed.
+          response.read_body do |chunk|
+            body << chunk
+            raise FetchError, "policy body too large" if body.bytesize > MAX_POLICY_BYTES
+          end
         end
       end
       body

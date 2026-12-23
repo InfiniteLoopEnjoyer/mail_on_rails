@@ -28,6 +28,13 @@ module MailOnRails
 
       LOGIN_ALLOWLIST_LOCK = Mutex.new
 
+      # Longest store-error text logged or handed back to a session (see
+      # error_text). An exception's message can quote what the client
+      # sent - PostgreSQL's does, in full, for a search string it cannot
+      # take - and a megabyte of that per command went to the log as it
+      # was. Long enough for any message worth reading.
+      ERROR_TEXT_MAX = 500
+
       # +ip+ is the mail client's address as the edge saw it, used for
       # brute-force throttling (AuthThrottle). It is optional so an edge
       # that cannot supply one still gets per-account throttling.
@@ -115,11 +122,20 @@ module MailOnRails
       # are verified by the daemon against verifier material, so the app
       # only learns of those failures when the daemon reports them.
       # +reservation+ is what a scram_credentials(reserve: true) call handed
-      # out: that exchange is already counted, so it is only logged here.
+      # out: the scopes it holds (the source's) are already counted, so
+      # only the rest (the account's) is counted here, and the failure is
+      # logged and put to the automatic ban once, like any other.
+      #
+      # The session reports every reserved exchange that did not end in a
+      # verified proof - a wrong proof, and equally one the client
+      # cancelled ("*"), dropped, or let run into a timeout after the
+      # server-first message. An exchange nobody finished is a failed
+      # login from that source; unreported it would be counted and yet
+      # appear in no log and earn no ban.
       def record_auth_failure(email, ip: nil, source: nil, reservation: nil)
         db do
           name, = login_name(email)
-          count_failure(name, ip, source, counted: !reservation.nil?,
+          count_failure(name, ip, source, counted: reserved_scopes(reservation),
                         outside: (:wrong_password if login_refused?(ip)))
           {}
         end
@@ -144,7 +160,9 @@ module MailOnRails
       # plaintext when this store saw one (nil for SCRAM, where it never
       # sees more than a proof); AuthAttempt decides whether to keep it.
       # +counted+ says the throttle already holds this failure (a
-      # reservation), so it must not be counted a second time.
+      # reservation), so it must not be counted a second time: true for
+      # both scopes, or the list of scopes that are held (a SCRAM
+      # reservation holds the source's only).
       #
       # Each step stands alone: the verdict is already decided when this
       # runs, and a failing counter or log write must not turn "wrong
@@ -166,8 +184,16 @@ module MailOnRails
                                   "#{loggable_login(email)} from #{ip}: outside the login allowlist, " \
                                   "and the password was right")
         end
-        bookkeeping("auth failure count") { AuthThrottle.record_failure(ip: ip, email: email) } unless counted
+        held = counted == true ? [ AuthThrottle::IP, AuthThrottle::ACCOUNT ] : (counted || [])
+        bookkeeping("auth failure count") do
+          AuthThrottle.record_failure(ip: (ip unless held.include?(AuthThrottle::IP)),
+                                      email: (email unless held.include?(AuthThrottle::ACCOUNT)))
+        end
         bookkeeping("auth attempt log") { log_attempt(email, ip, source, outcome, password: password) }
+        # Refused for its source while the listed countries have no
+        # ranges: not a ban's business (see login_allowed_cidrs).
+        return if outside && login_countries_pending?
+
         bookkeeping("auth auto-ban") do
           BannedIp.auto_ban_after_failure(ip: ip, email: email, source: source, outside: !outside.nil?)
         end
@@ -189,11 +215,23 @@ module MailOnRails
       #
       # The account-scope exemption for a known source applies here as in
       # authenticate. +reserve+ is the session's opt-in to counting the
-      # exchange up front, as authenticate does (the daemon adjudicates,
-      # so the store cannot refund on its own): the result then carries
-      # reservation:, which the session hands to record_auth_success when
-      # the proof verifies and to record_auth_failure when it does not. An
-      # exchange the client abandons stays counted.
+      # exchange up front (the daemon adjudicates, so the store cannot
+      # refund on its own): the result then carries reservation:, which
+      # the session hands to record_auth_success when the proof verifies
+      # and to record_auth_failure in every other case - a wrong proof, a
+      # cancelled exchange, a dropped or timed-out connection.
+      #
+      # Only the source's scope is counted up front, unlike authenticate.
+      # There the verdict follows in the same call; here it is the
+      # client's to withhold, and a count taken against the account for
+      # an exchange nobody finishes let two addresses hold any mailbox
+      # blocked for everyone else by starting exchanges and walking away.
+      # The account's scope is counted when the failure is reported. What
+      # an exchange that is never reported costs is therefore its own
+      # source's budget and nothing else. The price: exchanges in flight
+      # from different addresses do not see each other in the account's
+      # budget until their verdicts land, so that scope can be overshot
+      # by the number in flight (each still bounded per source).
       def scram_credentials(email, ip: nil, source: nil, reserve: false)
         db do
           name, addressable = login_name(email)
@@ -203,18 +241,18 @@ module MailOnRails
 
           holds = nil
           if reserve
-            blocked, holds = AuthThrottle.reserve(ip: ip, email: name, exempt_known_source: true)
+            blocked, holds = AuthThrottle.reserve(ip: ip, email: nil)
             next throttled_result(blocked, name, ip, source) if blocked
           end
 
           key = AuthThrottle.normalize(name)
-          # From outside the login allowlist every name gets the decoy: the
-          # proof cannot verify, and the failure the session then reports
-          # (record_auth_failure) is logged and banned as one from outside.
-          # (Canary accounts excepted, as in authenticate.)
+          # From outside the login allowlist every name gets decoy keys:
+          # the proof cannot verify, and the failure the session then
+          # reports (record_auth_failure) is logged and banned as one from
+          # outside. (Canary accounts excepted, as in authenticate.)
           account = EmailAccount.find_by(email: key) if addressable
-          account = nil if account && !account.honeypot? && login_refused?(ip)
-          material = if account&.scram_salt
+          refused = account && !account.honeypot? && login_refused?(ip)
+          material = if account&.scram_salt && !refused
             {
               account_id: account.id,
               email: account.email,
@@ -225,7 +263,16 @@ module MailOnRails
               honeypot: account.honeypot?
             }
           else
-            Scram.decoy_credentials(key, decoy_secret)
+            decoy = Scram.decoy_credentials(key, decoy_secret)
+            # A real account keeps its own salt and cost in the decoy.
+            # They are what the client sees in the server-first message:
+            # with the decoy's, one address inside the allowlist and one
+            # outside were enough to tell which names exist, by asking
+            # for the same name from both and comparing.
+            if refused && account.scram_salt
+              decoy = decoy.merge(salt_base64: account.scram_salt, iterations: account.scram_iterations)
+            end
+            decoy
           end
           holds ? material.merge(reservation: holds) : material
         end
@@ -251,21 +298,42 @@ module MailOnRails
       # The networks a login may come from, as plain CIDR strings, polled
       # by this store's Netserv::LoginAllowlist (login_refused?): the
       # imported ranges of the login_allowed_countries plus the
-      # login_allowed_networks. An
-      # empty array means "no restriction" there, and is what this returns
-      # when neither setting is set - and when countries are set but none
-      # of their ranges has been imported yet (a fresh install, a failed
-      # first download): refusing everyone until a job runs would lock the
-      # owner out of their own mailbox. A database problem returns db's
-      # error hash, which keeps the last good list.
+      # login_allowed_networks. An empty array means "no restriction"
+      # there, and is what this returns when neither setting is set. A
+      # database problem returns db's error hash, which keeps the last
+      # good list.
+      #
+      # Countries that are set but have no imported range yet (a fresh
+      # install, a first download that failed, a code no registry uses)
+      # contribute nothing:
+      #
+      #   - with no login_allowed_networks the list is empty and nothing
+      #     is refused - refusing everyone until a job runs would lock
+      #     the owner out of their own mailbox;
+      #   - with networks set, those are enforced. The whole list used to
+      #     read as empty here, so a country list that lost its ranges
+      #     silently switched the listed networks off with it. A login
+      #     from anywhere else now fails as one from outside - but the
+      #     server cannot tell whether that address belongs to a listed
+      #     country, so it is throttled and logged and NOT put to the
+      #     automatic ban (login_countries_pending?): the owner's own
+      #     address must not be banned for good in the minutes between
+      #     saving the setting and the first import.
       def login_allowed_cidrs
         countries = login_allowed_countries
         networks = Settings[:login_allowed_networks]
-        return [] if countries.empty? && networks.empty?
+        if countries.empty? && networks.empty?
+          @login_countries_pending = false
+          return []
+        end
 
         db do
           ranges = countries.empty? ? [] : CountryNetwork.where(country: countries).pluck(:cidr)
-          countries.any? && ranges.empty? ? [] : ranges + networks
+          # Kept with the list it describes: the allowlist reads this
+          # method whenever the fingerprint below moves, and an import
+          # landing moves it.
+          @login_countries_pending = countries.any? && ranges.empty?
+          ranges + networks
         end
       end
 
@@ -281,6 +349,21 @@ module MailOnRails
           [ countries, networks,
             *CountryNetwork.where(country: countries)
                            .pick(Arel.sql("COUNT(*)"), Arel.sql("MAX(id)"), Arel.sql("MAX(updated_at)")) ]
+        end
+      end
+
+      # The sources the listeners' connection caps keep room for, read by
+      # Netserv::KnownSources on the OpsSync tick: the throttle keys that
+      # logged in successfully within honeypot_collateral_days (history
+      # and sessions open right now, canary accounts aside), and those
+      # that delivered mail in that time. Optional store method. A
+      # database problem returns db's error hash, which keeps the last
+      # good lists.
+      def known_sources
+        db do
+          since = AuthThrottle.known_source_days.days.ago
+          { logins: ClosedConnection.login_sources(since: since) | OpenConnection.login_sources,
+            deliveries: ClosedConnection.delivery_sources(since: since) | OpenConnection.delivery_sources }
         end
       end
 
@@ -385,6 +468,15 @@ module MailOnRails
         { account_id: nil, email: nil, throttled: true, retry_after: blocked[:retry_after] }
       end
 
+      # The throttle scopes a SCRAM reservation holds, for count_failure:
+      # false when there is none (nothing is counted yet). The value is
+      # this store's own, handed back by the session.
+      def reserved_scopes(reservation)
+        return false if reservation.nil?
+
+        Array(reservation).filter_map { |hold| hold.first if hold.is_a?(Array) }
+      end
+
       # A client's login name as the store will key, look up and record
       # it, and whether it can name an account at all. SASL bytes arrive
       # raw: invalid UTF-8 or a NUL fails the database round trip outright
@@ -400,11 +492,13 @@ module MailOnRails
       end
 
       # A login name as a log line may carry it: client-chosen, so a CR/LF
-      # or control byte in one would forge a line of its own. Printable
-      # characters only, bounded, "(empty)" for none - the sessions'
-      # loggable_user.
+      # or control byte in one would forge a line of its own, and a
+      # direction override would make it read as another name. Printable
+      # characters only (no invisible format ones either), bounded,
+      # "(empty)" for none - the sessions' loggable_user.
       def loggable_login(name)
-        text = name.to_s.dup.force_encoding(Encoding::UTF_8).scrub("?").gsub(/[^[:graph:]]/, "?")[0, 80]
+        text = name.to_s.dup.force_encoding(Encoding::UTF_8).scrub("?")
+                   .gsub(/[^[:graph:]]/, "?").gsub(AuthAttempt::FORMAT_CHARACTERS, "?")[0, 80]
         text.empty? ? "(empty)" : text
       end
 
@@ -413,8 +507,24 @@ module MailOnRails
       def bookkeeping(what)
         yield
       rescue StandardError => e
-        MailOnRails.logger.error("[mail_on_rails] #{what} failed: #{e.class}: #{e.message}")
+        MailOnRails.logger.error("[mail_on_rails] #{what} failed: #{error_text(e)}")
         nil
+      end
+
+      # "Class: message" for a log line or a reply: one line whatever the
+      # message holds, and bounded. CR and LF are written as the escapes
+      # the session transcripts use, any other control byte as \xNN, and
+      # invalid UTF-8 and invisible format characters as "?"; past
+      # ERROR_TEXT_MAX bytes the message is cut and its real size noted.
+      def error_text(error)
+        raw = error.message.to_s.b
+        text = raw.byteslice(0, ERROR_TEXT_MAX).gsub(/[\x00-\x1f\x7f]/n) do |byte|
+          { "\r" => "\\r", "\n" => "\\n" }.fetch(byte) { format("\\x%02X", byte.ord) }
+        end
+        text = text.force_encoding(Encoding::UTF_8).scrub("?").gsub(AuthAttempt::FORMAT_CHARACTERS, "?")
+        text = text.byteslice(0, ERROR_TEXT_MAX).scrub("")
+        text += " ... (#{raw.bytesize} bytes)" if raw.bytesize > ERROR_TEXT_MAX
+        "#{error.class}: #{text}"
       end
 
       # The attempt log is an audit trail, not part of the verdict, so it is
@@ -441,6 +551,10 @@ module MailOnRails
         Settings[:login_allowed_countries].map(&:upcase).uniq.sort
       end
 
+      # True while login_allowed_countries is set and none of its ranges
+      # is imported, as of the list the allowlist last read.
+      def login_countries_pending? = @login_countries_pending == true
+
       # Whether a login from +ip+ is to fail for where it comes from. Asked
       # on the login path, which already talks to the database, so the
       # allowlist's snapshot is refreshed right here (at most one read of
@@ -458,11 +572,15 @@ module MailOnRails
         false
       end
 
+      # The error hash carries the same bounded, single-line text that is
+      # logged (error_text): sessions log it again and may put it in a
+      # reply.
       def db
         MailOnRails.app_executor.wrap { yield }
       rescue StandardError => e
-        MailOnRails.logger.error("[mail_on_rails] store error: #{e.class}: #{e.message}")
-        { error: "#{e.class}: #{e.message}", code: :internal }
+        text = error_text(e)
+        MailOnRails.logger.error("[mail_on_rails] store error: #{text}")
+        { error: text, code: :internal }
       end
     end
   end

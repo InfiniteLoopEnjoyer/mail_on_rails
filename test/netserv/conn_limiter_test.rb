@@ -82,4 +82,96 @@ class ConnLimiterTest < Minitest::Test
 
     assert_empty limiter.instance_variable_get(:@per_ip)
   end
+
+  # -- M6 (22 Dec): a share of the cap is kept for sources with standing --
+
+  def split_limiter(max: 10, per_ip: 4, reserve: 2, per_unknown_ip: 1, standings: {})
+    Limiter.new(max, per_ip: per_ip, reserve: reserve, per_unknown_ip: per_unknown_ip,
+                standing: ->(ip) { standings[ip] })
+  end
+
+  test "strangers fill only the slots that are not kept, and a trusted source still gets in" do
+    limiter = split_limiter(standings: { "198.51.100.7" => :trusted })
+
+    8.times { |i| assert limiter.acquire("203.0.113.#{i + 1}"), "stranger #{i + 1} of 8 fits" }
+    refute limiter.acquire("203.0.113.99"), "the ninth stranger meets the kept share"
+    2.times { assert limiter.acquire("198.51.100.7"), "the kept slots are the trusted source's" }
+    refute limiter.acquire("198.51.100.7"), "and the process-wide cap still binds"
+  end
+
+  test "a stranger is held to the lower per-address cap, a known or trusted source to the ordinary one" do
+    limiter = split_limiter(max: 20, reserve: 0, per_unknown_ip: 2,
+                            standings: { "198.51.100.7" => :trusted, "192.0.2.25" => :known })
+
+    2.times { assert limiter.acquire("203.0.113.1") }
+    refute limiter.acquire("203.0.113.1"), "a third connection from a stranger's address"
+    4.times { assert limiter.acquire("192.0.2.25") }
+    refute limiter.acquire("192.0.2.25")
+    4.times { assert limiter.acquire("198.51.100.7") }
+    refute limiter.acquire("198.51.100.7")
+  end
+
+  test "a source that only delivered mail shares the strangers' slots" do
+    limiter = split_limiter(max: 6, per_ip: 4, reserve: 2, standings: { "192.0.2.25" => :known, "192.0.2.26" => :known })
+
+    4.times { assert limiter.acquire("192.0.2.25") }
+    refute limiter.acquire("192.0.2.26"), "delivering a message does not buy a kept slot"
+    limiter.release("192.0.2.25")
+    assert limiter.acquire("192.0.2.26")
+  end
+
+  test "the lower cap never raises a tighter per-ip cap" do
+    limiter = split_limiter(per_ip: 1, per_unknown_ip: 3, reserve: 0)
+
+    assert limiter.acquire("203.0.113.1")
+    refute limiter.acquire("203.0.113.1")
+  end
+
+  test "releasing gives the shared slot back, whatever the source's standing has become" do
+    standings = {}
+    limiter = split_limiter(max: 4, reserve: 2, per_unknown_ip: 2, standings: standings)
+
+    2.times { assert limiter.acquire("203.0.113.1") }
+    refute limiter.acquire("203.0.113.2"), "both shared slots are taken"
+    standings["203.0.113.1"] = :trusted # it logged in meanwhile
+    limiter.release("203.0.113.1")
+    assert limiter.acquire("203.0.113.2"), "its release freed a shared slot"
+    limiter.release("203.0.113.1")
+    limiter.release("203.0.113.2")
+
+    assert_equal 0, limiter.instance_variable_get(:@shared_count)
+    assert_empty limiter.instance_variable_get(:@shared)
+    assert_equal 0, limiter.instance_variable_get(:@count)
+  end
+
+  test "a peer without an address counts with the strangers, without a per-address cap" do
+    limiter = split_limiter(max: 5, reserve: 2)
+
+    3.times { assert limiter.acquire(nil) }
+    refute limiter.acquire(nil)
+    limiter.release(nil)
+    assert limiter.acquire(nil)
+  end
+
+  test "a share that would leave strangers nothing still leaves them one slot" do
+    limiter = split_limiter(max: 2, reserve: 5)
+
+    assert limiter.acquire("203.0.113.1")
+    refute limiter.acquire("203.0.113.2")
+  end
+
+  test "the limits are resolved per check" do
+    reserve = 0
+    limiter = Limiter.new(4, per_ip: 4, reserve: -> { reserve }, per_unknown_ip: -> { 4 }, standing: ->(_ip) { })
+
+    3.times { assert limiter.acquire("203.0.113.1") }
+    reserve = 2
+    refute limiter.acquire("203.0.113.1"), "a share switched on live applies to the next accept"
+  end
+
+  test "without a standing source the two plain caps are all there is" do
+    limiter = Limiter.new(3, per_ip: 3, reserve: 2, per_unknown_ip: 1)
+
+    3.times { assert limiter.acquire("203.0.113.1") }
+  end
 end

@@ -3,6 +3,7 @@
 require "test_helper"
 require "mail_on_rails/netserv/ops_sync"
 require "mail_on_rails/netserv/denylist"
+require "mail_on_rails/netserv/known_sources"
 
 # Netserv::OpsSync against a scripted server and a recording store: the
 # tick projects the live picture only when it changed, heartbeats every
@@ -12,7 +13,7 @@ require "mail_on_rails/netserv/denylist"
 # test/db/ops_state_test.rb.
 class OpsSyncTest < Minitest::Test
   class FakeServer
-    attr_accessor :connections, :lockouts, :kicked, :denylist
+    attr_accessor :connections, :lockouts, :kicked, :denylist, :known_sources
     attr_reader :notified
 
     def initialize
@@ -239,6 +240,26 @@ class OpsSyncTest < Minitest::Test
     ensure
       MailOnRails::Settings.reset!
     end
+  end
+
+  test "the tick keeps the known sources fresh: the store's lists on their ttl, live logins every time" do
+    store = Class.new(RecordingStore) do
+      def known_sources
+        @calls << [ :known_sources ]
+        { logins: [ "198.51.100.7" ], deliveries: [] }
+      end
+    end.new
+    @server.known_sources = MailOnRails::Netserv::KnownSources.new(store, ttl: 60)
+    @server.connections = [ { connection_id: 1, peer_ip: "203.0.113.40", port: 993, connected_at: Time.at(0),
+                              user: "owner@example.test" } ]
+    sync = MailOnRails::Netserv::OpsSync.new(@server, store, interval: 0.05, stale_after: 30)
+
+    2.times { sync.tick }
+
+    assert_equal 1, store.calls.count { |call| call.first == :known_sources }, "one store read per ttl"
+    assert_equal :trusted, @server.known_sources.standing("198.51.100.7")
+    assert_equal :trusted, @server.known_sources.standing("203.0.113.40"), "logged in on this listener right now"
+    assert_nil @server.known_sources.standing("203.0.113.41")
   end
 
   test "every tick sweeps stale listeners" do

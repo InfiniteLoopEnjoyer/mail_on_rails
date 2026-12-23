@@ -16,7 +16,11 @@ require "mail_on_rails/send_quota"
 # The reply is addressed to the envelope return path (RFC 3834 section 4)
 # - the one address the sending MTA had to be able to receive at - never
 # to the freely forgeable Reply-To/From headers, so a stranger can't aim
-# our DKIM-signed auto-replies at a third party. It is sent with the null
+# our DKIM-signed auto-replies at a third party. The envelope sender is
+# just as forgeable until something checks it, so a reply goes out only
+# when the caller vouches for it (return_path_authentic: the mailroom
+# passes SPF's or DMARC's verdict), and it quotes at most SUBJECT_EXCERPT
+# characters of the inbound Subject. It is sent with the null
 # envelope sender, so the reply is itself unbounceable, and marked
 # Auto-Submitted: auto-replied (so other compliant responders won't
 # answer it back). It rides the normal outbound path: SmtpOutboundMessage
@@ -25,17 +29,35 @@ module MailOnRails
   module VacationResponder
     REPLY_WINDOW = 7.days
 
+    # How much of the inbound Subject the default reply subject quotes.
+    # The text is the sender's own and lands in a DKIM-signed message from
+    # the hosted domain; 60 characters is enough to recognise which mail
+    # is being answered ("Automatic reply: Lunch on Friday?") and too
+    # little to carry a message of its own.
+    SUBJECT_EXCERPT = 60
+
     module_function
 
     # +mail+ is the parsed inbound message, +return_path+ its envelope
-    # sender (the mailroom knows it from the edge stamp). Returns true when
-    # a reply went out.
-    def deliver_if_due(account, mail, return_path:, quota: MailOnRails::SendQuota.shared)
+    # sender (the mailroom knows it from the edge stamp), and
+    # +return_path_authentic+ whether anything showed that sender to be
+    # real: SPF passed for it, or DMARC passed with it aligned to the
+    # From, or a local login submitted it. It has no default - an envelope
+    # sender nobody checked is whatever the client typed after MAIL FROM,
+    # and answering it mails a third party on a stranger's say-so. Returns
+    # true when a reply went out.
+    def deliver_if_due(account, mail, return_path:, return_path_authentic:, quota: MailOnRails::SendQuota.shared)
       return false unless account.vacation_active?
       return false if bounce?(return_path) || auto_generated?(mail) || list_traffic?(mail)
 
       recipient = return_path.to_s.strip.delete("<>")
       return false if own_address?(account, recipient)
+
+      unless return_path_authentic
+        Rails.logger.info "[mail_on_rails] vacation reply from #{account.email} skipped: " \
+                          "the envelope sender was not authenticated"
+        return false
+      end
 
       # The free pre-check keeps repeat mail from a within-window
       # correspondent from burning quota slots; the atomic claim comes
@@ -101,11 +123,13 @@ module MailOnRails
       reply.from    = account.name.present? ? "#{account.name} <#{account.email}>" : account.email
       reply.to      = recipient
       # The inbound Subject is attacker-controlled text landing in an
-      # outbound header; strip CR/LF explicitly (the Mail gem usually
-      # encodes, but this must not depend on it) - same rule as
+      # outbound header: only a short excerpt of it is quoted, with every
+      # control character gone (subject_excerpt), and CR/LF is stripped
+      # from the result explicitly (the Mail gem usually encodes, but this
+      # must not depend on it) - same rule as
       # Store::SmtpBackend#sanitize_header. The admin-entered
       # vacation_subject gets the same treatment for free.
-      subject = account.vacation_subject.presence || "Automatic reply: #{original.subject}".strip
+      subject = account.vacation_subject.presence || "Automatic reply: #{subject_excerpt(original)}".strip
       reply.subject = subject.gsub(/[\r\n]/, " ")
       reply.date    = Time.current
       reply.body    = account.vacation_body.to_s
@@ -118,6 +142,14 @@ module MailOnRails
       reply.header["Auto-Submitted"] = "auto-replied"
       reply.header["X-Auto-Response-Suppress"] = "All"
       reply.to_s
+    end
+
+    # The first SUBJECT_EXCERPT characters of the inbound Subject as a
+    # header can carry them (EmailMessage.header_text: valid UTF-8, line
+    # breaks to spaces, no control characters), marked when cut.
+    def subject_excerpt(original)
+      text = EmailMessage.header_text(EmailMessage.header_field(original, :subject)).to_s.strip
+      text.length > SUBJECT_EXCERPT ? "#{text[0, SUBJECT_EXCERPT].rstrip}..." : text
     end
 
     def header(mail, name)

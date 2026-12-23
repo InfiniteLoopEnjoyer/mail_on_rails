@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "../header_field"
+require_relative "../idn"
 
 module MailOnRails
   module SenderAuth
@@ -24,9 +25,35 @@ module MailOnRails
       # single-From gate unseen and onto the reader's screen.
       FROM = HeaderField.matcher("from")
 
-      # => lowercased domain String, or nil.
+      # The From domain as a hostname - lowercase ASCII, A-labels for an
+      # internationalized name, no trailing dot - or nil. That is the name
+      # DNS is asked about, so DMARC is evaluated for what resolves.
+      #
+      # nil, exactly, when:
+      #   - the message opens with the empty line, or has no From field;
+      #   - it has more than one From field (under any spelling of the
+      #     name HeaderField reads as From);
+      #   - the one From holds no mailbox, more than one, group syntax, or
+      #     unbalanced quotes, comments or angle brackets;
+      #   - the addr-spec contains "=?" anywhere (an encoded-word; the Mail
+      #     gem decodes one even there, so "ceo@=?utf-8?q?bank.test?="
+      #     displays as ceo@bank.test);
+      #   - the domain, after comments are removed (inside an angle-addr
+      #     too: "<ceo@bank.test(x)>" is bank.test) and after IDNA, is not
+      #     hostname syntax (Idn.hostname?): a domain-literal, a single
+      #     label, an all-numeric last label, a trailing dot, a space or
+      #     NBSP, a control or 8-bit byte that IDNA does not map away, a
+      #     label over 63 octets, an underscore.
+      #
+      # Characters IDNA maps are mapped: "BANK.test", fullwidth letters
+      # and a zero-width space inside "bank.test" all come back as
+      # "bank.test", since that is the domain a reader sees.
+      #
+      # Read as bytes whatever the encoding of +data+: nothing in the
+      # message makes this raise.
       def domain(data)
-        fields = unfolded_headers(data)
+        data = data.to_s
+        fields = unfolded_headers(data.encoding == Encoding::BINARY ? data : data.b)
         from = fields.select { |f| f.match?(FROM) }
         return nil unless from.size == 1
 
@@ -54,12 +81,21 @@ module MailOnRails
         end
       end
 
-      # Header block cut at the first empty line, tolerating bare-LF input
-      # the same way the previous implementation did, unfolded into one
-      # string per field.
+      BARE_LF = /(?<!\r)\n/
+
+      # The header fields, each unfolded into one string, in the encoding
+      # the message came in. The header block is HeaderField's - the one
+      # every scanner and the size cap at the SMTP edge share - so a
+      # message that opens with the empty line has no fields and no From:
+      # cutting at the first CRLF CRLF instead read everything behind a
+      # leading blank line as header, megabytes the cap had measured as
+      # zero. Bare-LF input is tolerated as before.
       def unfolded_headers(data)
-        block = data.to_s.gsub(/(?<!\r)\n/, "\r\n").partition("\r\n\r\n").first
-        block.split(/\r\n(?![ \t])/).map { |field| field.gsub("\r\n", "") }
+        data = data.to_s
+        encoding = data.encoding
+        bytes = encoding == Encoding::BINARY ? data : data.b
+        bytes = bytes.gsub(BARE_LF, "\r\n") if bytes.match?(BARE_LF)
+        HeaderField.fields(bytes).map { |field| field.gsub("\r\n", "").force_encoding(encoding) }
       end
 
       # Splits a mailbox-list on top-level commas, tracking quoted
@@ -110,24 +146,31 @@ module MailOnRails
         parts.map(&:strip).reject(&:empty?)
       end
 
+      # The mailbox's domain held to hostname syntax, as A-labels. The
+      # test used to be "no whitespace or specials", which let through
+      # names that are no domain at all - "bank.test(x)",
+      # "=?utf-8?q?bank.test?=" - for which DMARC finds no policy while
+      # the Mail gem strips or decodes them into the real bank.test for
+      # the reader. Comments go first, inside an angle-addr as well (the
+      # gem strips them there too), so one cannot carry a second @.
       def mailbox_domain(mailbox)
         spec = addr_spec(mailbox)
-        return nil unless spec
-
-        domain = domain_part(spec)
-        return nil unless domain&.match?(/\A[^\s@\[\]<>:;,"]+\z/)
-
-        domain.downcase
+        domain = spec && domain_part(strip_comments(spec).strip)
+        domain && !domain.end_with?(".") ? Idn.hostname(domain) : nil
       end
 
       # The addr-spec: the content of the single top-level angle-addr if
       # present (minus any obsolete route), otherwise the mailbox with
-      # comments stripped.
+      # comments stripped. nil for one that carries an encoded-word: RFC
+      # 2047 section 5 forbids it there, and a reader that decodes it
+      # anyway shows a different address from the one checked here.
       def addr_spec(mailbox)
         content = angle_contents(mailbox)
         return nil if content == :invalid
 
         spec = (content || strip_comments(mailbox)).strip
+        return nil if spec.include?("=?")
+
         spec = strip_route(spec)
         spec&.empty? ? nil : spec
       end

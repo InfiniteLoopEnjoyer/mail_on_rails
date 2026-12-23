@@ -193,4 +193,82 @@ class AuthThrottleTest < DbSuite::TestCase
     assert MailOnRails::AuthThrottle.check(ip: "198.51.100.7", email: "bob@example.test", exempt_known_source: yes)
     assert_equal 1, asked, "nor when the ip scope blocks anyway"
   end
+
+  # -- what the web sign-in needs (22 Dec) ---------------------------------
+
+  T = MailOnRails::AuthThrottle
+
+  test "a caller with no account in hand uses the ip scope alone: check, reserve, refund, record_failure" do
+    ip = "203.0.113.20"
+    assert_nil T.check(ip: ip, email: nil)
+
+    blocked, holds = T.reserve(ip: ip, email: nil)
+    assert_nil blocked
+    assert_equal [ "ip" ], holds.map(&:first)
+    assert_equal 1, T.ip_failures(ip)
+    T.refund(holds)
+    assert_equal 0, T.ip_failures(ip)
+
+    3.times { T.record_failure(ip: ip, email: nil) }
+    assert_equal "ip", T.check(ip: ip, email: nil)[:scope]
+    refused, nothing = T.reserve(ip: ip, email: nil)
+    assert_equal "ip", refused[:scope]
+    assert_nil nothing
+    assert_equal 0, T.where(scope: "account").count, "nothing was counted under an empty account key"
+  end
+
+  test "an arbitrary account key keeps its spelling apart from case and edge whitespace" do
+    assert_equal "web:user@example.test", T.normalize(" web:User@Example.test ")
+
+    2.times { T.record_failure(ip: nil, email: "web:User@example.test") }
+    assert_equal "account", T.check(ip: "198.51.100.1", email: "web:user@example.test")[:scope]
+    assert_nil T.check(ip: "198.51.100.1", email: "user@example.test"), "the plain address is another key"
+    assert_equal 1, T.clear_account("WEB:user@example.test")
+    assert_nil T.check(ip: nil, email: "web:user@example.test")
+  end
+
+  test "the web account scope is a budget of its own, in both directions" do
+    2.times { T.record_failure(ip: nil, email: "owner@example.test") } # ten strangers at the IMAP port
+    assert_equal "account", T.check(ip: nil, email: "owner@example.test")[:scope]
+    assert_nil T.check(ip: "198.51.100.1", email: "owner@example.test", account_scope: T::WEB_ACCOUNT),
+               "a mail-side block does not refuse the web sign-in"
+
+    blocked, holds = T.reserve(ip: "198.51.100.1", email: "owner@example.test", account_scope: T::WEB_ACCOUNT)
+    assert_nil blocked
+    assert_equal [ %w[ip 198.51.100.1], %w[web_account owner@example.test] ], holds.map { |hold| hold.first(2) }
+    T.refund(holds)
+    assert_equal 0, T.where(scope: T::WEB_ACCOUNT).sum(:failure_count)
+
+    T.clear_account("owner@example.test")
+    2.times { T.record_failure(ip: "198.51.100.2", email: "owner@example.test", account_scope: T::WEB_ACCOUNT) }
+    verdict = T.check(ip: "198.51.100.9", email: "owner@example.test", account_scope: T::WEB_ACCOUNT)
+    assert_equal "web_account", verdict[:scope]
+    assert_nil T.check(ip: "198.51.100.9", email: "owner@example.test"), "and a web-side block does not refuse mail logins"
+    assert_equal 2, T.ip_failures("198.51.100.2"), "the source's scope is shared: one address, one budget"
+
+    assert_equal 0, T.clear_account("owner@example.test"), "clearing the mail scope leaves the web block"
+    assert_equal 1, T.clear_account("owner@example.test", account_scope: T::WEB_ACCOUNT)
+  end
+
+  test "no mail login name can be counted into the web scope, whatever it spells" do
+    store = MailOnRails::Store::WithSource.new(MailOnRails::Store::Base.new, "imap")
+    3.times { |i| store.authenticate("web_account:owner@example.test", "x", ip: "203.0.113.#{i + 1}") }
+    3.times { |i| store.record_auth_failure("owner@example.test", ip: "203.0.113.#{i + 10}") }
+
+    assert_equal 0, T.where(scope: T::WEB_ACCOUNT).count
+    assert_nil T.check(ip: "198.51.100.1", email: "owner@example.test", account_scope: T::WEB_ACCOUNT)
+  end
+
+  test "a web caller's own evidence lifts the web account block, as the mail edges' does theirs" do
+    2.times { T.record_failure(ip: nil, email: "owner@example.test", account_scope: T::WEB_ACCOUNT) }
+
+    assert T.check(ip: "198.51.100.1", email: "owner@example.test", account_scope: T::WEB_ACCOUNT, exempt_known_source: -> { false })
+    assert_nil T.check(ip: "198.51.100.1", email: "owner@example.test", account_scope: T::WEB_ACCOUNT,
+                       exempt_known_source: -> { true })
+  end
+
+  test "an unknown account scope is an error, not a silent miss" do
+    assert_raises(ArgumentError) { T.check(ip: nil, email: "owner@example.test", account_scope: "ip") }
+    assert_raises(ArgumentError) { T.record_failure(ip: nil, email: "owner@example.test", account_scope: "web") }
+  end
 end

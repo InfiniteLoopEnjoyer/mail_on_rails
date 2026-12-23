@@ -28,6 +28,12 @@ module MailOnRails
 
     scope :recent, ->(since) { where(closed_at: since..) }
 
+    # Ceiling on the list of known sources handed to a listener (see
+    # login_sources): every listener holds it in memory, and delivering
+    # one message puts a stranger on it. Far above what one site's
+    # correspondents and devices come to in honeypot_collateral_days.
+    KNOWN_SOURCES_MAX = 5_000
+
     # The per-source cap counts by Netserv.throttle_key (the /64 for IPv6),
     # derived here so every writer - record, the rollup, a console insert -
     # keys the same way. A rollup row's ip is already the key.
@@ -114,6 +120,11 @@ module MailOnRails
         where(closed_at: ...(now - retention_days.days)).delete_all
       end
 
+      def newest_keys(scope)
+        scope.where.not(throttle_key: nil).group(:throttle_key)
+             .order(Arel.sql("MAX(closed_at) DESC")).limit(KNOWN_SOURCES_MAX).pluck(:throttle_key)
+      end
+
       # Idle connections from an address's throttle key since +since+, both
       # protocols together - a scanner sweeping 25/465/587/143/993 is one
       # source, not five. A rollup row sits at the start of its window, so
@@ -156,6 +167,24 @@ module MailOnRails
 
         where(protocol: PROTOCOLS, throttle_key: Netserv.throttle_key(ip), closed_at: since..,
               rollup: false, username: account).exists?
+      end
+
+      # The throttle keys with a successful login since +since+ (canary
+      # accounts aside) and those that delivered mail - what the
+      # listeners' connection caps keep room for (Netserv::KnownSources,
+      # read on the ops tick, never on a connection thread). Newest
+      # first and bounded: past KNOWN_SOURCES_MAX the oldest evidence is
+      # left out, and such a source is held to a stranger's share until
+      # it shows up again.
+      def login_sources(since:)
+        scope = where(closed_at: since.., rollup: false).where.not(username: nil)
+        canaries = EmailAccount.honeypots.pluck(:email)
+        scope = scope.where.not(username: canaries) if canaries.any?
+        newest_keys(scope)
+      end
+
+      def delivery_sources(since:)
+        newest_keys(where(closed_at: since.., rollup: false, messages: 1..))
       end
 
       # The history list on a live connections page: one protocol, newest

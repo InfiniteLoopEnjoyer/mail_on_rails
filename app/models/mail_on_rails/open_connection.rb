@@ -79,6 +79,20 @@ module MailOnRails
         end
       end
 
+      # The live half of ClosedConnection.login_sources and
+      # delivery_sources: the throttle keys of sessions logged in (canary
+      # accounts aside) or delivering right now. Bounded by the listeners'
+      # connection caps.
+      def login_sources
+        canaries = EmailAccount.honeypots.pluck(:email)
+        where.not(username: nil).where.not(peer_ip: nil).pluck(:peer_ip, :username)
+             .filter_map { |peer, user| Netserv.throttle_key(peer) if canaries.exclude?(user) }.uniq
+      end
+
+      def delivery_sources
+        where(messages: 1..).where.not(peer_ip: nil).pluck(:peer_ip).map { |peer| Netserv.throttle_key(peer) }.uniq
+      end
+
       # The live half of AuthThrottle.known_source?: is a session from this
       # address's throttle key logged in as +account+ right now? Same shape
       # as working_from? - the key is compared in Ruby over rows the

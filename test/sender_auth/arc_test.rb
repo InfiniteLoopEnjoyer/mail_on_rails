@@ -135,9 +135,12 @@ class ArcTest < Minitest::Test
   end
 
   test "arc_trusted_pass? honors the smtp_arc_trusted_sealers setting" do
+    # What the sealer's own records must add to an intact chain is in
+    # l10_arc_override_test.rb; here it vouches in full.
     result = MailOnRails::SenderAuth::Result.new(
-      spf: { result: :fail }, dkim: [], dmarc: { result: :fail, policy: :reject },
-      arc: { result: :pass, sealer: "forwarder.test", sealers: [ "forwarder.test" ] }
+      spf: { result: :fail }, dkim: [], dmarc: { result: :fail, policy: :reject, from_domain: "origin.test" },
+      arc: { result: :pass, sealer: "forwarder.test", sealers: [ "forwarder.test" ],
+             from_signed: true, dmarc_pass_for: "origin.test" }
     )
     refute result.arc_trusted_pass?, "no sealers are trusted by default"
 
@@ -145,8 +148,9 @@ class ArcTest < Minitest::Test
     assert result.arc_trusted_pass?, "the listed sealer must match case-insensitively"
 
     failed = MailOnRails::SenderAuth::Result.new(
-      spf: { result: :fail }, dkim: [], dmarc: { result: :fail, policy: :reject },
-      arc: { result: :fail, sealer: "forwarder.test", sealers: [ "forwarder.test" ] }
+      spf: { result: :fail }, dkim: [], dmarc: { result: :fail, policy: :reject, from_domain: "origin.test" },
+      arc: { result: :fail, sealer: "forwarder.test", sealers: [ "forwarder.test" ],
+             from_signed: true, dmarc_pass_for: "origin.test" }
     )
     refute failed.arc_trusted_pass?, "only an intact chain can override"
   ensure

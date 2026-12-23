@@ -67,6 +67,9 @@ module MailOnRails
       class Budget
         class Exceeded < StandardError; end
 
+        # The monotonic clock reading the resolve must be over by.
+        attr_reader :deadline
+
         def initialize(queries: MAX_QUERIES, crypto: MAX_CRYPTO, nsec3_hashes: MAX_NSEC3_HASHES,
                        seconds: MAX_SECONDS)
           @queries = queries
@@ -107,7 +110,8 @@ module MailOnRails
 
       Ctx = Struct.new(:budget, :now, :stack, :hasher)
 
-      # +transport+ needs only query(name, type) => Dnsruby::Message.
+      # +transport+ needs only query(name, type) => Dnsruby::Message; one
+      # whose query also takes deadline: is given the resolve's.
       # +now+ is the verification clock (tests pin it to replay captured
       # responses). +trust_anchors+ maps canonical zone names to DS
       # records; the default is the IANA root.
@@ -117,6 +121,7 @@ module MailOnRails
         @budget_opts = budget
         @transport = transport || Transport.new(nameservers: nameservers,
                                                 fallback_nameservers: fallback_nameservers)
+        @transport_deadline = takes_deadline?(@transport)
         @anchors = {}
         @anchor_names = []
         trust_anchors.each do |zone, ds_records|
@@ -152,6 +157,12 @@ module MailOnRails
 
       private
 
+      def takes_deadline?(transport)
+        transport.method(:query).parameters.any? { |_kind, name| name == :deadline }
+      rescue NameError
+        false
+      end
+
       def chase(qname, qtype, ctx, cname_depth)
         msg = query(qname, qtype, ctx)
 
@@ -174,9 +185,16 @@ module MailOnRails
         validate_negative(msg, qname, qtype, ctx)
       end
 
+      # The transport is handed the end of the time budget when it takes
+      # one, so the budget also holds inside a query: checked only between
+      # queries, one slow reply outlasted it by days.
       def query(name, type, ctx)
         ctx.budget.query!
-        msg = @transport.query(name.to_s(true), type)
+        msg = if @transport_deadline
+          @transport.query(name.to_s(true), type, deadline: ctx.budget.deadline)
+        else
+          @transport.query(name.to_s(true), type)
+        end
         rcode = msg.rcode
         unless rcode == Dnsruby::RCode.NOERROR || rcode == Dnsruby::RCode.NXDOMAIN
           raise Transport::TempError, "upstream returned #{rcode} for #{name} #{type}"
@@ -278,7 +296,8 @@ module MailOnRails
         result =
           if msg.rcode == Dnsruby::RCode.NXDOMAIN
             Nsec3Proof.name_error(qname, nsec3s, hasher: ctx.hasher) ||
-              NsecProof.name_error(qname, nsecs)
+              NsecProof.name_error(qname, nsecs) ||
+              NsecProof.compact_name_error(qname, qtype, nsecs)
           else
             Nsec3Proof.no_data(qname, qtype, nsec3s, hasher: ctx.hasher) ||
               Nsec3Proof.wildcard_no_data(qname, qtype, nsec3s, hasher: ctx.hasher) ||

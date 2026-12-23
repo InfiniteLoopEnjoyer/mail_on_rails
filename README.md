@@ -164,7 +164,10 @@ a recurring schedule. Without them:
 The schedule itself lives in the host app, not the gem - copy the
 `config/recurring.yml` from
 [mail_on_rails_admin](https://github.com/InfiniteLoopEnjoyer/mail_on_rails_admin)
-as the reference. An SMTP-only or IMAP-only container therefore still
+as the reference, and its `config/queue.yml`: `DeliverSmtpOutboundJob`
+runs on its own queue, `outbound`, which should get a single-thread
+worker of its own so that a slow destination can never hold the threads
+that route inbound mail. An SMTP-only or IMAP-only container therefore still
 needs a sibling job process (`bin/jobs`) against the same database; a
 standalone mode that runs Solid Queue inside `bin/mail_server` is on the
 todo list.

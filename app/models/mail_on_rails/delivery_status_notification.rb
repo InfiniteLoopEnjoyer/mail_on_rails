@@ -131,9 +131,11 @@ module MailOnRails
       value.to_s.gsub(/\+([0-9A-F]{2})/) { Regexp.last_match(1).hex.chr }
     end
 
-    # Stored errors can span lines; a delivery-status field cannot.
+    # Stored errors can span lines; a delivery-status field cannot. The
+    # text is largely a remote server's, so it is also cut to the stored
+    # length and cleaned of control characters whoever the caller is.
     def single_line(error)
-      error.to_s.gsub(/\s+/, " ").strip
+      SmtpOutboundMessage.clean_error(error)
     end
   end
 end

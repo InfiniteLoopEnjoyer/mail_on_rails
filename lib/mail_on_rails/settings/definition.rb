@@ -48,10 +48,10 @@ module MailOnRails
       # semantics the variables shipped with: a default-on switch is
       # disabled only by "0", a default-off switch is enabled only by "1"
       # (Settings::Check warns about "true"/"yes"/"off" spellings).
-      # Strings and addresses go through the setting's validation rule
-      # like an initializer value or a database row does - a scanner
-      # address or a hostname is no safer for having arrived through the
-      # environment - and fail the way those tiers do, with an
+      # Strings, addresses and lists go through the setting's validation
+      # rule like an initializer value or a database row does - a scanner
+      # address, a hostname or an allowlist entry is no safer for having
+      # arrived through the environment - and fail the way those tiers do, with an
       # ArgumentError naming the variable (Settings.validate_env! turns it
       # into the boot's Netserv::Config::Error; `check` lists it).
       def env_value
@@ -61,7 +61,7 @@ module MailOnRails
         case type
         when :integer then Netserv::Config.int(env, default, min: min || 0, max: max)
         when :boolean then default ? raw != "0" : raw == "1"
-        when :list then parse_list(raw)
+        when :list then validated_env(parse_list(raw), raw)
         else validated_env(normalize(raw), raw)
         end
       end

@@ -23,6 +23,8 @@ module MailOnRails
     #    overrides (Settings.poll!) - each on its own TTL, so the accept
     #    thread only ever reads in-memory snapshots and a slow database
     #    delays a ban or a retune by seconds instead of delaying banners;
+    #    likewise the sources the connection cap keeps room for
+    #    (Netserv::KnownSources#pull);
     # 3. kicks live sessions whose peer the store's denylist now bans - a
     #    BannedIp row is the command, no separate kick needed - and those
     #    named by pending ConnectionKick rows (honeypot kick), acking each
@@ -109,6 +111,7 @@ module MailOnRails
         sync_picture
         poll_settings
         refresh_denylist
+        refresh_known_sources
         kick_banned
         process_kicks
         sweep_stale
@@ -166,6 +169,18 @@ module MailOnRails
         @server.denylist&.pull
       rescue StandardError => e
         warn_once(:denylist, e)
+      end
+
+      # The sources the connection cap keeps room for (see
+      # Netserv::KnownSources): its TTL read of the store, plus this
+      # listener's own logged-in sessions on every tick.
+      def refresh_known_sources
+        return unless @server.respond_to?(:known_sources) && (known = @server.known_sources)
+
+        known.pull
+        known.observe(@server.connections)
+      rescue StandardError => e
+        warn_once(:known_sources, e)
       end
 
       # Live sessions whose peer is now on the admin ban list: the

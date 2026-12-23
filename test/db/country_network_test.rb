@@ -2,6 +2,7 @@
 
 require_relative "test_helper"
 require "socket"
+require "stringio"
 require "mail_on_rails/netserv/login_allowlist"
 
 # The login allowlist's data: importing the registries' country ranges
@@ -10,12 +11,18 @@ require "mail_on_rails/netserv/login_allowlist"
 class CountryNetworkTest < DbSuite::TestCase
   ENV_KEYS = %w[MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS].freeze
 
-  HEADER = [
-    "2|nro|20261205|777321|19821213|20261205|+0000",
-    "nro|*|ipv4|*|271885|summary",
-    "nro|*|ipv6|*|387520|summary",
-    "arin|CA|asn|577|1|19900101|assigned|x|e-stats"
-  ].freeze
+  # The file's opening lines for +records+: the version line, one summary
+  # line per record type giving how many lines of it follow, an AS record.
+  def header(records, ipv4: records.count { |r| r.include?("|ipv4|") }, ipv6: records.count { |r| r.include?("|ipv6|") })
+    [ "2|nro|20261205|#{records.size + 1}|19821213|20261205|+0000",
+      ("nro|*|ipv4|*|#{ipv4}|summary" if ipv4),
+      ("nro|*|ipv6|*|#{ipv6}|summary" if ipv6),
+      "arin|CA|asn|577|1|19900101|assigned|x|e-stats" ].compact
+  end
+
+  # Every file needs both address types; tests that only care about IPv4
+  # get one IPv6 record of a country nobody asks for.
+  FILLER_V6 = "ripencc|DE|ipv6|2001:db8:ffff::|48|20000327|assigned|z"
 
   def setup
     super
@@ -36,12 +43,23 @@ class CountryNetworkTest < DbSuite::TestCase
 
   def store = @store ||= MailOnRails::Store::Base.new
 
-  def fetch_returning(*records)
-    ->(_url, &line) { (HEADER + records).each(&line) }
+  def fetch_returning(*records, **summary)
+    records += [ FILLER_V6 ]
+    ->(_url, &line) { (header(records, **summary) + records).each(&line) }
   end
 
-  def refresh(countries, *records)
-    MailOnRails::CountryNetwork.refresh!(countries: countries, fetch: fetch_returning(*records))
+  def refresh(countries, *records, force: false, **summary)
+    MailOnRails::CountryNetwork.refresh!(countries: countries, fetch: fetch_returning(*records, **summary), force: force)
+  end
+
+  def captured_log
+    io = StringIO.new
+    original = MailOnRails.logger
+    MailOnRails.logger = ActiveSupport::Logger.new(io)
+    yield
+    io.string
+  ensure
+    MailOnRails.logger = original
   end
 
   def cidrs(country) = MailOnRails::CountryNetwork.where(country: country).order(:cidr).pluck(:cidr)
@@ -132,6 +150,74 @@ class CountryNetworkTest < DbSuite::TestCase
     assert_equal [ "192.0.2.0/24" ], cidrs("CA")
   end
 
+  # -- L2 (22 Dec): a file that cannot be believed changes nothing -------
+
+  CA_BLOCKS = Array.new(20) { |i| "arin|CA|ipv4|192.0.#{i * 2}.0|256|19960618|assigned|a#{i}" }.freeze
+
+  test "a file with fewer records than its own summary announces is refused, above the record floor too" do
+    refresh(%w[CA], *CA_BLOCKS)
+
+    error = assert_raises(MailOnRails::CountryNetwork::FetchError) do
+      refresh(%w[CA], *CA_BLOCKS.first(19), ipv4: 20)
+    end
+    assert_match(/incomplete: 19 ipv4 records where the file announces 20/, error.message)
+    assert_equal 20, cidrs("CA").size
+
+    assert_raises(MailOnRails::CountryNetwork::FetchError) { refresh(%w[CA], *CA_BLOCKS, ipv6: 5) }
+    assert_equal 20, cidrs("CA").size
+  end
+
+  test "a file without its summary lines is refused" do
+    error = assert_raises(MailOnRails::CountryNetwork::FetchError) { refresh(%w[CA], *CA_BLOCKS, ipv6: nil) }
+
+    assert_match(/no summary line/, error.message)
+    assert_equal 0, MailOnRails::CountryNetwork.count
+  end
+
+  test "an import that would drop a country to nothing keeps the table" do
+    refresh(%w[CA], *CA_BLOCKS)
+
+    error = assert_raises(MailOnRails::CountryNetwork::FetchError) do
+      refresh(%w[CA], "arin|US|ipv4|198.51.100.0|256|19960618|assigned|b")
+    end
+    assert_match(/know none of CA/, error.message)
+    assert_raises(MailOnRails::CountryNetwork::FetchError) do
+      refresh(%w[CA US], "arin|US|ipv4|198.51.100.0|256|19960618|assigned|b")
+    end
+    assert_equal 20, cidrs("CA").size
+    assert_empty cidrs("US")
+  end
+
+  test "an import that would take more than a tenth of a country's rows keeps the table" do
+    refresh(%w[CA], *CA_BLOCKS)
+
+    error = assert_raises(MailOnRails::CountryNetwork::FetchError) { refresh(%w[CA], *CA_BLOCKS.first(17)) }
+    assert_match(/would cut CA from 20 rows to 17/, error.message)
+    assert_equal 20, cidrs("CA").size
+
+    assert_equal 18, refresh(%w[CA], *CA_BLOCKS.first(18)), "a tenth is within what a week moves"
+    assert_equal 18, cidrs("CA").size
+  end
+
+  test "force imports a shrunken country, and a country no longer wanted goes without it" do
+    refresh(%w[CA US], *CA_BLOCKS, "arin|US|ipv4|198.51.100.0|256|19960618|assigned|b")
+
+    assert_equal 10, refresh(%w[CA], *CA_BLOCKS.first(10), force: true)
+    assert_equal 10, cidrs("CA").size
+    assert_empty cidrs("US"), "dropping a country from the setting is not a shrink"
+  end
+
+  test "a code the registries do not use is an error in the log, and the rest is imported" do
+    log = captured_log do
+      assert_equal 1, refresh(%w[CA UK], "arin|CA|ipv4|192.0.2.0|256|19960618|assigned|a",
+                              "ripencc|GB|ipv4|198.51.100.0|256|19960618|assigned|b")
+    end
+
+    assert_match(/UK is not a country code the registries use/, log)
+    assert_equal [ "192.0.2.0/24" ], cidrs("CA")
+    assert_empty cidrs("UK")
+  end
+
   test "a failed fetch keeps the existing rows" do
     refresh(%w[CA], "arin|CA|ipv4|192.0.2.0|256|19960618|assigned|a")
 
@@ -196,11 +282,17 @@ class CountryNetworkTest < DbSuite::TestCase
     assert_equal [ "192.0.2.0/24", "2001:db8:5::/48", "203.0.113.9" ], store.login_allowed_cidrs.sort
   end
 
-  test "countries without imported ranges restrict nothing, extras or not" do
+  test "countries without imported ranges restrict nothing on their own" do
+    ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES"] = "CA"
+
+    assert_equal [], store.login_allowed_cidrs
+  end
+
+  test "countries without imported ranges do not switch the listed networks off" do
     ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES"] = "CA"
     ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS"] = "203.0.113.9"
 
-    assert_equal [], store.login_allowed_cidrs
+    assert_equal [ "203.0.113.9" ], store.login_allowed_cidrs
   end
 
   test "networks on their own are the whole allowlist" do

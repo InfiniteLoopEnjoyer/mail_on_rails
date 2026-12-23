@@ -36,22 +36,47 @@ module MailOnRails
     MIN_IPV4_PREFIX = 8
     MIN_IPV6_PREFIX = 32
 
-    # Automatic /64 bans inside one /48 before they are replaced by a ban
-    # on the /48. A /48 is what one site is assigned (RFC 6177) and what a
-    # tunnel broker hands anyone for free: its holder has 65,536 /64s to
-    # be banned from one at a time. Set high because some providers carve
-    # customer /64s out of a shared /48 - this many separately banned
-    # sources in one is an operator, not a coincidence.
+    # Automatic /64 bans inside one /48 before they are folded into bans
+    # on wider prefixes. A /48 is what one site is assigned (RFC 6177) and
+    # what a tunnel broker hands anyone for free: its holder has 65,536
+    # /64s to be banned from one at a time. Set high because some
+    # providers carve customer /64s out of a shared /48 - this many
+    # separately banned sources in one is an operator, not a coincidence.
     COLLAPSE_THRESHOLD = 256
     COLLAPSE_PREFIX = 48
+    # The step in between. A /56 is the usual assignment to one home or
+    # one dedicated server, and it is exactly 256 /64s: folded straight
+    # into the /48, one customer failing a login from each of its own
+    # /64s got the 255 neighbouring customers banned with it. So the /64s
+    # are folded per /56 first, and the /48 is banned only on evidence
+    # from many /56s (COLLAPSE_SPREAD).
+    COLLAPSE_STEP_PREFIX = 56
+    # Distinct /56s that must be involved before a /48 is banned: sixteen
+    # separately assigned networks in one /48 is the whole site's
+    # operator (or a /52 and up, which no single customer is handed). It
+    # also sets what a /56 must hold to be folded on its own - its even
+    # share of the threshold, 256 / 16 = 16 banned /64s.
+    COLLAPSE_SPREAD = 16
 
     # Ceiling on automatic rows altogether (an attacker with many /48s, or
-    # a spread of IPv4 addresses, is not stopped by the collapse). Past it
-    # the oldest automatic rows are dropped: every listener holds the list
-    # in memory and the admin pages list it, and an old automatic ban is
-    # the one most likely to sit on a reassigned address by now. A source
-    # that comes back earns its ban again on the first offence.
+    # a spread of IPv4 addresses, is not stopped by the collapse). At the
+    # ceiling a new automatic ban first makes room by dropping an old one:
+    # every listener holds the list in memory and the admin pages list
+    # it, and an old automatic ban is the one most likely to sit on a
+    # reassigned address by now. A source that comes back earns its ban
+    # again on the first offence.
     AUTOMATIC_ROWS_MAX = 20_000
+    # No automatic ban younger than this is dropped to make room. Without
+    # it, whoever can fail a login from enough addresses flushes every
+    # automatic ban in minutes, their own from an hour ago included; with
+    # it the worst they do is fill the list, after which new automatic
+    # bans are skipped (and logged) until rows age past this or an
+    # operator prunes. Three days is longer than a scanning campaign
+    # keeps one address and short against the months the list takes to
+    # fill at an ordinary rate.
+    EVICTION_MIN_AGE = 3.days
+    # How often "the list is full, a ban was skipped" is logged.
+    CAP_LOG_INTERVAL = 3600
 
     scope :manual, -> { where(source: "manual") }
     scope :spamhaus_drop, -> { where(source: "spamhaus_drop") }
@@ -62,6 +87,13 @@ module MailOnRails
     # on the next import).
     scope :removable, -> { where.not(source: "spamhaus_drop") }
     scope :automatic, -> { where(source: AUTOMATIC_SOURCES) }
+    # Automatic bans that stand for many: the rows collapse_into_prefix
+    # wrote. An automatic ban is otherwise always one IPv4 address or
+    # one /64.
+    scope :folded, lambda {
+      automatic.where(arel_table[:cidr].matches("%/#{COLLAPSE_STEP_PREFIX}")
+                        .or(arel_table[:cidr].matches("%/#{COLLAPSE_PREFIX}")))
+    }
 
     before_validation :normalize_cidr
 
@@ -74,7 +106,16 @@ module MailOnRails
 
     class << self
       def collapse_threshold = COLLAPSE_THRESHOLD
+      def collapse_spread = COLLAPSE_SPREAD
       def automatic_rows_max = AUTOMATIC_ROWS_MAX
+
+      # Whether the automatic bans have reached their ceiling: from here
+      # on each new one drops an old one, or is skipped when none is old
+      # enough to drop (EVICTION_MIN_AGE). One indexed count; for the
+      # admin page.
+      def automatic_cap_reached?
+        automatic.count >= automatic_rows_max
+      end
 
       def auto_ban? = MailOnRails::Settings[:auth_auto_ban]
       def auto_ban_failures = MailOnRails::Settings[:auth_auto_ban_failures]
@@ -108,14 +149,15 @@ module MailOnRails
       end
 
       # "auto: failed imap login as bob@example.test" - the username is
-      # attacker-supplied, so it is reduced to printable characters and
-      # cut short before it lands on the admin page.
+      # attacker-supplied, so it is reduced to printable characters (the
+      # invisible format ones, AuthAttempt::FORMAT_CHARACTERS, are not
+      # among them) and cut short before it lands on the admin page.
       # ("auto: imap login from outside the allowlist as ..." when that is
       # why it failed).
       def auto_ban_note(email, source, outside: false)
         surface = source.presence || "mail"
         note = outside ? "auto: #{surface} login from outside the allowlist" : "auto: failed #{surface} login"
-        user = email.to_s.gsub(/[^[:graph:]]/, "")[0, 80]
+        user = email.to_s.gsub(/[^[:graph:]]/, "").gsub(AuthAttempt::FORMAT_CHARACTERS, "")[0, 80]
         note += " as #{user}" unless user.empty?
         note
       end
@@ -257,13 +299,21 @@ module MailOnRails
       # (canonicalize, on every write path), which makes "is there a row
       # for one of the networks containing this address" a lookup of at
       # most 129 exact strings in the unique cidr index.
-      def covering(ip)
+      #
+      # +automatic+ narrows the question to one kind of ban: false for
+      # those no setting wrote (a person's, and the imported DROP list),
+      # true for the automatic ones; nil, the default, asks about all.
+      # A surface with a throttle of its own may want to honour only
+      # what an operator decided. (For one source exactly, the scopes
+      # work too: BannedIp.manual.covering(ip).)
+      def covering(ip, automatic: nil)
         addr = IPAddr.new(ip.to_s)
         # A v4-mapped address (an IPv4 peer seen through a dual-stack
         # socket) is an IPv4 ban's business.
         addr = addr.native if addr.ipv4_mapped?
-        where(cidr: containing_cidrs(addr)).select { |ban| ban.covers_addr?(addr) }
-                                           .min_by { |ban| ban.network.prefix }
+        bans = where(cidr: containing_cidrs(addr))
+        bans = automatic ? bans.automatic : bans.where.not(source: AUTOMATIC_SOURCES) unless automatic.nil?
+        bans.select { |ban| ban.covers_addr?(addr) }.min_by { |ban| ban.network.prefix }
       rescue IPAddr::Error
         nil
       end
@@ -349,6 +399,11 @@ module MailOnRails
       # arrives as the gateway address, and that one row would ban them
       # all. Loud, because the failure that led here was real and the
       # operator should know their listener sits behind such a hop.
+      #
+      # Returns the row that now bans the address - its own, or the wider
+      # one it was folded into - or nil when nothing was written (a local
+      # address, a full list with nothing old enough to drop, another
+      # edge getting there first).
       def create_auto_ban(ip, source:, note:)
         if Netserv.local?(ip)
           MailOnRails.logger.warn("[mail_on_rails] refusing to auto-ban local address #{ip} (#{source}: #{note}) - " \
@@ -356,83 +411,178 @@ module MailOnRails
                                   "really one machine")
           return nil
         end
+        return nil unless room_for_automatic_row?(ip)
 
         row = create!(cidr: Netserv.throttle_key(ip), source: source, note: note)
         MailOnRails.logger.warn("[mail_on_rails] auto-banned #{row.cidr}: #{row.note}")
-        bound_automatic_rows(row) || row
+        fold_automatic_rows(row) || row
       rescue ActiveRecord::RecordNotUnique
         nil # another edge banned it first
       end
 
-      # Keeps the automatic rows bounded after one more was written (see
-      # the class comment). Returns the /48 row when +row+ was folded into
-      # one, otherwise nil. Best-effort: the ban that led here is already
-      # in force, and tidying must not undo it.
-      def bound_automatic_rows(row)
-        collapsed = collapse_into_prefix(row)
-        drop_oldest_automatic_rows
-        collapsed
+      # Keeps the automatic rows under their ceiling before one more is
+      # written (see AUTOMATIC_ROWS_MAX): drops the oldest rows that are
+      # old enough to drop, single addresses before folded prefixes - a
+      # folded row stands for hundreds of bans and must not go as one.
+      # False when the list is full and nothing may be dropped; the new
+      # ban is then skipped, which costs its source nothing it did not
+      # have before (the throttle still applies) and keeps what is there.
+      def room_for_automatic_row?(ip)
+        excess = automatic.count - automatic_rows_max + 1
+        return true unless excess.positive?
+
+        old = automatic.where(created_at: ...EVICTION_MIN_AGE.ago).order(:created_at, :id)
+        doomed = old.where.not(id: folded.select(:id)).limit(excess).pluck(:id)
+        doomed += old.merge(folded).limit(excess - doomed.size).pluck(:id) if doomed.size < excess
+        if doomed.any?
+          where(id: doomed).delete_all
+          MailOnRails.logger.warn("[mail_on_rails] automatic bans at #{automatic_rows_max}: dropped the " \
+                                  "#{doomed.size} oldest to make room")
+          MailOnRails.refresh_denylists
+        end
+        return true if doomed.size >= excess
+
+        log_cap_skip(ip)
+        false
       rescue StandardError => e
         MailOnRails.logger.error("[mail_on_rails] bounding automatic bans failed: #{e.class}: #{e.message}")
+        true
+      end
+
+      # Once an hour per process, not once per skipped ban: when this
+      # fires, strangers are setting the pace.
+      def log_cap_skip(ip)
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        return if @cap_logged_at && now - @cap_logged_at < CAP_LOG_INTERVAL
+
+        @cap_logged_at = now
+        MailOnRails.logger.error("[mail_on_rails] automatic bans are at their ceiling (#{automatic_rows_max}) and none " \
+                                 "is older than #{EVICTION_MIN_AGE.inspect}: not banning #{ip}, or any further " \
+                                 "address, until rows age out or are removed on the auth attempts page")
+      end
+
+      # Folds automatic /64 bans into wider ones after one more was
+      # written. Returns the wider row +row+ was folded into, otherwise
+      # nil. Best-effort: the ban that led here is already in force, and
+      # tidying must not undo it.
+      def fold_automatic_rows(row)
+        collapse_into_prefix(row)
+      rescue StandardError => e
+        MailOnRails.logger.error("[mail_on_rails] folding automatic bans failed: #{e.class}: #{e.message}")
         nil
       end
 
-      # Once collapse_threshold automatic /64 bans sit inside +row+'s /48,
-      # one automatic ban on the /48 replaces them. Only automatic /64
-      # rows are counted and only those are removed - a manual ban inside
-      # the /48 stays exactly as its author wrote it - and nothing is
-      # widened over a honeypot-allowlisted network. Lifting the /48 row
-      # lifts what it replaced.
+      # Once collapse_threshold automatic /64 bans sit inside +row+'s /48
+      # they are folded, in two steps (see COLLAPSE_STEP_PREFIX):
+      #
+      #   1. every /56 holding at least its even share of the threshold
+      #      becomes one ban on that /56. All 256 /64s of one /56 are
+      #      exactly that /56, so one customer's bans never reach past
+      #      its own assignment;
+      #   2. the /48 itself is banned only when the /56 bans in it now
+      #      number collapse_spread, or when the threshold's worth of
+      #      /64 bans is still left spread thinly over at least that
+      #      many /56s (the holder of a whole /48 rotating through it).
+      #
+      # Only automatic rows are counted and only those are removed - a
+      # manual ban inside stays exactly as its author wrote it. No fold
+      # is made over a network the operator named (the honeypot
+      # allowlist, login_allowed_networks) or one that did mail work
+      # lately (fold_exempt?): a wider ban must not take in a source the
+      # narrower ones were never about. Lifting a folded row lifts what
+      # it replaced.
       def collapse_into_prefix(row)
         net = row.network
         return nil unless net&.ipv6? && net.prefix == 64
 
-        wider = net.mask(COLLAPSE_PREFIX)
-        inside = automatic_64s_within(wider)
+        site = net.mask(COLLAPSE_PREFIX)
+        inside = automatic_within(site, 64)
         return nil if inside.size < collapse_threshold
-        return nil if HoneypotEvent.allowlist_networks.any? { |allowed| overlap?(allowed, wider) }
 
-        note = "auto: #{inside.size} banned /64s in this /#{COLLAPSE_PREFIX} folded into one ban " \
-               "(last - #{row.note.to_s.delete_prefix('auto: ')})"
+        share = [ (collapse_threshold.to_f / collapse_spread).ceil, 1 ].max
+        working = nil
+        exempt = ->(wider) { fold_exempt?(wider, working ||= working_networks) }
+        result = nil
+        inside.group_by { |_id, addr| addr.mask(COLLAPSE_STEP_PREFIX) }.each do |step, group|
+          next if group.size < share || exempt.call(step)
+
+          folded = fold(group, step, row, "#{group.size} banned /64s in this /#{COLLAPSE_STEP_PREFIX}")
+          result = folded if folded&.network&.include?(net)
+        end
+
+        thin = automatic_within(site, 64)
+        steps = automatic_within(site, COLLAPSE_STEP_PREFIX)
+        spread_thin = thin.size >= collapse_threshold &&
+                      thin.map { |_id, addr| addr.mask(COLLAPSE_STEP_PREFIX) }.uniq.size >= collapse_spread
+        if (steps.size >= collapse_spread || spread_thin) && !exempt.call(site)
+          what = steps.any? ? "#{steps.size} banned /#{COLLAPSE_STEP_PREFIX}s and #{thin.size} banned /64s" : "#{thin.size} banned /64s"
+          result = fold(thin + steps, site, row, "#{what} in this /#{COLLAPSE_PREFIX}") || result
+        end
+        result
+      end
+
+      # Replaces +rows+ ([ id, network ] pairs) with one automatic ban on
+      # +wider+, carrying the latest ban's source and reason.
+      def fold(rows, wider, row, what)
+        note = "auto: #{what} folded into one ban (last - #{row.note.to_s.delete_prefix('auto: ')})"
         collapsed = transaction do
-          where(id: inside.map(&:first)).delete_all
-          create!(cidr: "#{wider}/#{COLLAPSE_PREFIX}", source: row.source, note: note.first(255))
+          where(id: rows.map(&:first)).delete_all
+          create!(cidr: "#{wider}/#{wider.prefix}", source: row.source, note: note.first(255))
         end
         MailOnRails.logger.warn("[mail_on_rails] auto-banned #{collapsed.cidr}: #{collapsed.note}")
         collapsed
       rescue ActiveRecord::RecordNotUnique, ActiveRecord::RecordInvalid
-        covering(row.cidr) # another edge folded the same /48 first
+        covering("#{wider}/#{wider.prefix}") # another edge folded the same network first
       end
 
-      # [ id, cidr ] of the automatic /64 rows inside +wider+. A /64 has no
-      # fixed string prefix once its address is compressed, so SQL only
-      # narrows (the leading groups that are spelled out in every member,
-      # as in HoneypotEvent.cap_scope) and the membership test is exact,
-      # in Ruby, over that narrowed set.
-      def automatic_64s_within(wider)
-        groups = wider.to_string.split(":").first(COLLAPSE_PREFIX / 16)
+      # [ id, network ] of the automatic rows of prefix length +prefix+
+      # inside +wider+. A network has no fixed string prefix once its
+      # address is compressed, so SQL only narrows (the leading groups
+      # that are spelled out in every member, as in
+      # HoneypotEvent.cap_scope) and the membership test is exact, in
+      # Ruby, over that narrowed set.
+      def automatic_within(wider, prefix)
+        groups = wider.to_string.split(":").first(wider.prefix / 16)
         leading = groups.take_while { |group| group != "0000" }.map { |group| group.to_i(16).to_s(16) }
-        prefix = leading.empty? ? "" : "#{leading.join(':')}:"
-        automatic.where(arel_table[:cidr].matches("#{sanitize_sql_like(prefix)}%/64", nil, true))
-                 .pluck(:id, :cidr).select do |_id, cidr|
-          wider.include?(IPAddr.new(cidr))
+        like = leading.empty? ? "" : "#{leading.join(':')}:"
+        automatic.where(arel_table[:cidr].matches("#{sanitize_sql_like(like)}%/#{prefix}", nil, true))
+                 .pluck(:id, :cidr).filter_map do |id, cidr|
+          addr = IPAddr.new(cidr)
+          [ id, addr ] if wider.include?(addr)
         rescue IPAddr::Error
-          false
+          nil
+        end
+      end
+
+      # Whether a ban on +wider+ would take in a network it must not: one
+      # on the honeypot allowlist or in login_allowed_networks, or one of
+      # +working+ (working_networks).
+      def fold_exempt?(wider, working)
+        named = HoneypotEvent.allowlist_networks + MailOnRails::Settings[:login_allowed_networks].filter_map do |cidr|
+          IPAddr.new(cidr.to_s)
+        rescue IPAddr::Error
+          nil
+        end
+        (named + working).any? { |net| overlap?(net, wider) }
+      end
+
+      # The IPv6 sources that logged in or delivered mail within
+      # honeypot_collateral_days, closed sessions and open ones - the
+      # evidence the listeners' connection caps read
+      # (Store::Base#known_sources), as networks.
+      def working_networks
+        since = HoneypotEvent.collateral_days.days.ago
+        keys = ClosedConnection.login_sources(since: since) | ClosedConnection.delivery_sources(since: since) |
+               OpenConnection.login_sources | OpenConnection.delivery_sources
+        keys.filter_map do |key|
+          IPAddr.new(key) if key.include?(":")
+        rescue IPAddr::Error
+          nil
         end
       end
 
       def overlap?(a, b)
         a.ipv4? == b.ipv4? && (a.include?(b) || b.include?(a))
-      end
-
-      def drop_oldest_automatic_rows
-        excess = automatic.count - automatic_rows_max
-        return unless excess.positive?
-
-        doomed = automatic.order(:created_at, :id).limit(excess).pluck(:id)
-        where(id: doomed).delete_all
-        MailOnRails.logger.warn("[mail_on_rails] automatic bans over #{automatic_rows_max}: dropped the #{doomed.size} oldest")
-        MailOnRails.refresh_denylists
       end
 
       def auto_ban_failed(ip, error)

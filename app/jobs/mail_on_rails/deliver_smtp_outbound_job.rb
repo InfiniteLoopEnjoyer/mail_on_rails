@@ -14,7 +14,24 @@ require "mail_on_rails/clamav_scanner"
 # accounts, so none of this can backscatter.
 module MailOnRails
   class DeliverSmtpOutboundJob < BaseJob
-    queue_as :default
+    # Delivery is the one job that talks to hosts of a stranger's choosing
+    # for minutes at a time, so it is kept away from the threads that
+    # route inbound mail and prune tables, twice over:
+    #
+    #   - its own queue, which the host app serves with a worker of one
+    #     thread (config/queue.yml). Whatever a destination manages to do
+    #     to a run, one thread is all it can ever hold;
+    #   - where the queue backend is Solid Queue, one run at a time, with
+    #     the schedule's next enqueue discarded while a run is going. A
+    #     long run would otherwise leave a backlog of runs that then fire
+    #     back to back, which is exactly the burst per-destination pacing
+    #     exists to prevent. The lock lapses with the stuck threshold, so
+    #     a run that died without releasing it holds delivery up for
+    #     about that long, not for good.
+    queue_as :outbound
+    if respond_to?(:limits_concurrency)
+      limits_concurrency to: 1, key: "smtp_outbound", duration: SmtpOutboundMessage::STUCK_AFTER, on_conflict: :discard
+    end
 
     BATCH = 50
 
@@ -31,7 +48,7 @@ module MailOnRails
     # itself are all somebody else's input, and an exception that ended
     # the run would let any of them hold up every message queued behind.
     def perform
-      SmtpOutboundMessage.stuck.update_all(status: :pending)
+      reclaim_stuck
 
       domain_batch = MailOnRails::Settings[:smtp_outbound_domain_batch].to_i
       attempted = Hash.new(0)
@@ -55,6 +72,24 @@ module MailOnRails
     end
 
     private
+
+    # A row still :delivering after SmtpOutboundMessage::STUCK_AFTER
+    # belongs to a run that died or hung. Handing it back untouched let a
+    # destination that hangs its sessions be claimed again by every later
+    # run, with attempts never moving and no bounce ever sent - so the
+    # lost attempt is charged like any other transient failure: backoff,
+    # and failure with a bounce once the attempts are spent. The touch
+    # makes the reclaim exclusive when two runs sweep at once.
+    def reclaim_stuck
+      SmtpOutboundMessage.stuck.order(:id).each do |message|
+        next unless SmtpOutboundMessage.stuck.where(id: message.id).update_all(updated_at: Time.current) == 1
+
+        transient_failure(message, "delivery attempt did not finish within " \
+                                   "#{SmtpOutboundMessage::STUCK_AFTER.inspect}; the attempt is counted as failed")
+      rescue StandardError => e
+        report_unexpected(message, e)
+      end
+    end
 
     def claim(message)
       claimed = SmtpOutboundMessage.where(id: message.id, status: :pending)
@@ -97,10 +132,11 @@ module MailOnRails
       end
       :delivered
     rescue OutboundDeliverer::PermanentError => e
-      Rails.logger.warn "[mail_on_rails] outbound #{message.id} to <#{message.recipient}> permanently failed: #{e.message}"
-      if message.record_failure!(e.message, permanent: true) == :failed
-        suppress_report_recipient(message, e.message)
-        bounce(message, e.message)
+      error = SmtpOutboundMessage.clean_error(e.message)
+      Rails.logger.warn "[mail_on_rails] outbound #{message.id} to <#{message.recipient}> permanently failed: #{error}"
+      if message.record_failure!(error, permanent: true) == :failed
+        suppress_report_recipient(message, error)
+        bounce(message, error)
       end
       :failed
     rescue OutboundDeliverer::TransientError => e
@@ -115,8 +151,11 @@ module MailOnRails
     end
 
     # A failure worth retrying: deferred with backoff, or - once the
-    # attempts are spent - failed for good and bounced.
+    # attempts are spent - failed for good and bounced. The error is
+    # mostly a remote server's words: it is cut and cleaned once here
+    # (SmtpOutboundMessage.clean_error) for the log, the row and the DSN.
     def transient_failure(message, error)
+      error = SmtpOutboundMessage.clean_error(error)
       if message.record_failure!(error, permanent: false) == :failed
         Rails.logger.warn "[mail_on_rails] outbound #{message.id} to <#{message.recipient}> giving up after #{message.attempts} attempts: #{error}"
         suppress_report_recipient(message, error)
@@ -133,7 +172,7 @@ module MailOnRails
     # reporter are where an operator finds them.
     def report_unexpected(message, error)
       Rails.logger.error "[mail_on_rails] outbound #{message.id} to <#{message.recipient}> raised " \
-                         "#{error.class}: #{error.message} (#{error.backtrace&.first})"
+                         "#{error.class}: #{SmtpOutboundMessage.clean_error(error.message)} (#{error.backtrace&.first})"
       Rails.error.report(error, handled: true, context: { outbound_message_id: message.id }) if Rails.respond_to?(:error)
     end
 

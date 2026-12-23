@@ -7,6 +7,7 @@ require_relative "conn_limiter"
 require_relative "auth_throttle"
 require_relative "rate_limiter"
 require_relative "denylist"
+require_relative "known_sources"
 require_relative "transcript"
 require_relative "probe_signatures"
 require_relative "honeypot_session"
@@ -63,13 +64,22 @@ module MailOnRails
       # spec[:session_lifetime] overrides.
       SESSION_LIFETIME = nil
 
-      # Cap on the implicit-TLS handshake. The session's own idle timeout
-      # is only set once the session runs - after TLS.accept - so without
-      # this bound a connected-but-silent peer parks its thread forever and
-      # its ConnLimiter slot leaks (TCP keepalive only reaps dead peers,
-      # not alive-and-idle ones). Overridable per listener via
+      # Cap on the implicit-TLS handshake, start to finish (Tls.accept's
+      # deadline - not a per-read timeout, which a peer trickling its
+      # ClientHello a byte at a time never trips). The session's own idle
+      # timeout is only set once the session runs - after TLS.accept - so
+      # without this bound a connected peer parks its thread and its
+      # ConnLimiter slot leaks (TCP keepalive only reaps dead peers, not
+      # alive-and-idle ones). Overridable per listener via
       # spec[:handshake_timeout].
       HANDSHAKE_TIMEOUT = 30
+
+      # How long past its handshake allowance (and its tarpit) a
+      # connection may still be without a session before the reaper
+      # closes it: the second line behind Tls.accept's own deadline, for
+      # whatever that loop does not cover. Long enough that the deadline
+      # always acts first.
+      HANDSHAKE_REAP_MARGIN = 5
 
       # Cadence of the ops-state sync thread (Netserv::OpsSync), seconds.
       # nil = the live Settings[:ops_sync_interval]; test servers pin a
@@ -91,10 +101,12 @@ module MailOnRails
       # RateLimiter served this connection (nil when none), kept so the ops
       # UI can mark slowed connections live and in the history log. id is
       # the per-listener sequence number that keys the connection's
-      # open_connections row. ended_by is set when WE closed the socket for
-      # our own reasons (:shutdown, :kick) - at teardown that is otherwise
-      # indistinguishable from the peer dropping, and the idle accounting
-      # must not blame a peer for a connection we cut short.
+      # open_connections row. ended_by is set when WE closed the socket -
+      # at teardown that is otherwise indistinguishable from the peer
+      # dropping. For our own reasons (:shutdown, :kick) the idle
+      # accounting must not blame a peer for a connection we cut short;
+      # :reaper is the opposite case, a peer that held the connection
+      # until one of our bounds ended it (see idle_reason).
       Conn = Struct.new(:thread, :session, :peer_ip, :spec, :connected_at, :started_at, :tarpit, :id, :ended_by)
 
       # Netserv::Tls speaks Logger (warn/error/info); the store speaks
@@ -116,7 +128,11 @@ module MailOnRails
         # The guards keep their per-IP state for the server's lifetime;
         # their limits are lambdas resolved per check, so a settings change
         # retunes them live without wiping counts or lockouts.
-        @limiter = ConnLimiter.new(-> { max_connections }, per_ip: -> { max_connections_per_ip })
+        @known_sources = KnownSources.new(store)
+        @limiter = ConnLimiter.new(-> { max_connections }, per_ip: -> { max_connections_per_ip },
+                                   reserve: -> { reserved_connections },
+                                   per_unknown_ip: -> { max_connections_per_unknown_ip },
+                                   standing: ->(ip) { @known_sources.standing(ip) })
         @throttle = AuthThrottle.new(limit: -> { auth_lockout_failures },
                                      window: -> { auth_lockout_seconds })
         @rate = RateLimiter.new(limit: -> { conn_rate_limit },
@@ -149,6 +165,10 @@ module MailOnRails
         # tick keeps it fresh (see Netserv::Denylist). Fail-soft - a store
         # error at boot means "no bans yet", retried on the first tick.
         @denylist.refresh!
+        # Likewise the sources the connection cap keeps room for
+        # (Netserv::KnownSources); until it has loaded nobody is treated
+        # as a stranger.
+        @known_sources.refresh!
         @lifecycle.synchronize do
           @expected_listeners = active.size
           @lifecycle_cv.broadcast
@@ -177,6 +197,10 @@ module MailOnRails
       # The accept-side denylist (admin bans); OpsSync kicks live sessions
       # it now matches.
       attr_reader :denylist
+
+      # The sources the connection cap keeps room for; OpsSync keeps it
+      # fresh.
+      attr_reader :known_sources
 
       # True once every listener socket is bound - the host process must
       # not report itself healthy before this (a deploy health check that
@@ -354,6 +378,17 @@ module MailOnRails
       def conn_rate_limit = self.class::CONN_RATE_LIMIT
       def conn_rate_window = self.class::CONN_RATE_WINDOW
 
+      # The split of the caps by a source's standing (Netserv::KnownSources,
+      # ConnLimiter): the share of max_connections kept for trusted
+      # sources, and the per-address cap for a source with no standing.
+      # One pair of settings for every protocol.
+      def conn_reserve_percent = Settings[:conn_reserve_percent]
+      def max_connections_per_unknown_ip = Settings[:max_conn_per_unknown_ip]
+
+      def reserved_connections
+        max_connections * conn_reserve_percent / 100
+      end
+
       private
 
       # The protocol servers' limit readers: a constant defined on the
@@ -386,22 +421,26 @@ module MailOnRails
       # -- session reaper ----------------------------------------------------
       #
       # One thread sweeping the registry for connections past their
-      # absolute lifetime. Closing the raw socket raises in the session's
-      # blocked read and unwinds it through handle's ensure (the same
-      # mechanism kick and shutdown use); no goodbye line is written, for
-      # shutdown's reason - the session may be mid-TLS. Not started when
-      # nothing configures a lifetime, which keeps the IMAP server (whose
-      # IDLE connections are long-lived by design) reaper-free by default.
+      # absolute lifetime, and for connections on an implicit-TLS
+      # listener that have no session yet although their handshake
+      # allowance is long over. Closing the raw socket raises in the
+      # session's blocked read and unwinds it through handle's ensure (the
+      # same mechanism kick and shutdown use); no goodbye line is written,
+      # for shutdown's reason - the session may be mid-TLS. Not started
+      # when nothing configures a lifetime and nothing listens with
+      # implicit TLS, which keeps a plaintext server without a lifetime
+      # reaper-free.
 
       def start_session_reaper(specs)
-        lifetimes = specs.map { |spec| spec.fetch(:session_lifetime) { self.class::SESSION_LIFETIME } }
-                         .select { |lifetime| lifetime&.positive? }
-        return if lifetimes.empty?
+        bounds = specs.map { |spec| spec.fetch(:session_lifetime) { self.class::SESSION_LIFETIME } }
+        bounds += specs.select { |spec| spec[:tls] == :implicit }.map { |spec| handshake_allowance(spec) }
+        bounds = bounds.select { |seconds| seconds&.positive? }
+        return if bounds.empty?
 
         # Sweep often enough that no connection outlives its cap by more
         # than a fraction; the cv wait (not sleep) lets shutdown's
         # broadcast end the thread promptly.
-        interval = (lifetimes.min / 4.0).clamp(0.05, 30)
+        interval = (bounds.min / 4.0).clamp(0.05, 30)
         Thread.new do
           loop do
             @lifecycle.synchronize do
@@ -418,14 +457,32 @@ module MailOnRails
         now = monotonic
         victims = @lifecycle.synchronize do
           @sessions.filter_map do |socket, conn|
+            age = now - conn.started_at
             lifetime = conn.spec.fetch(:session_lifetime) { self.class::SESSION_LIFETIME }
-            [ socket, conn ] if lifetime&.positive? && now - conn.started_at > lifetime
+            if lifetime&.positive? && age > lifetime
+              [ socket, conn, "session lifetime exceeded" ]
+            elsif handshake_overdue?(conn, age)
+              [ socket, conn, "TLS handshake never finished" ]
+            end
           end
         end
-        victims.each do |socket, conn|
-          @store.log(:warn, "#{protocol_name} closing connection from #{conn.peer_ip}: session lifetime exceeded")
+        victims.each do |socket, conn, why|
+          @store.log(:warn, "#{protocol_name} closing connection from #{conn.peer_ip}: #{why}")
+          conn.ended_by ||= :reaper
           close_quietly(socket)
         end
+      end
+
+      def handshake_allowance(spec)
+        spec[:handshake_timeout] || HANDSHAKE_TIMEOUT
+      end
+
+      # An implicit-TLS connection still without a session once its
+      # tarpit, its handshake allowance and the margin have all passed.
+      def handshake_overdue?(conn, age)
+        return false unless conn.session.nil? && conn.spec[:tls] == :implicit
+
+        age > (conn.tarpit || 0) + handshake_allowance(conn.spec) + self.class::HANDSHAKE_REAP_MARGIN
       end
 
       def record_auth_failure(ip)
@@ -513,8 +570,9 @@ module MailOnRails
         sleep(delay) if delay&.positive?
         ctx = @tls&.context
         if spec[:tls] == :implicit && ctx
-          socket.timeout = spec[:handshake_timeout] || HANDSHAKE_TIMEOUT if socket.respond_to?(:timeout=)
-          socket = Tls.accept(socket, ctx)
+          allowance = handshake_allowance(spec)
+          socket.timeout = allowance if socket.respond_to?(:timeout=)
+          socket = Tls.accept(socket, ctx, timeout: allowance)
         end
         session = session_class.new(socket, @store, spec, ctx)
         # Seed the accept-time address so session logs and policy checks
@@ -592,14 +650,24 @@ module MailOnRails
       # the one shape it cannot report is a failed implicit-TLS handshake,
       # which ends before a session exists. A missing session on a
       # plaintext listener is our own constructor failing, not the peer's
-      # doing. The lifetime reaper deliberately leaves no mark: holding a
-      # connection open in silence until it is reaped is the behavior
-      # being counted.
+      # doing.
+      #
+      # The reaper is not "ourselves" in that sense: holding a connection
+      # open until it is reaped is the behavior being counted. The session
+      # cannot tell a reaped socket from a dropped one, so it is told
+      # (reaped=, when it has the writer) before it is asked. It needs to
+      # know because a session that tried something - an AUTH that was
+      # never adjudicated, a MAIL FROM no recipient followed - is not idle
+      # when the peer then leaves, and is when the peer sits on the slot
+      # until a bound of ours ends it (the held_* reasons, see
+      # docs/store_contract.md).
       def idle_reason(conn)
-        return nil if conn.ended_by
+        return nil if conn.ended_by && conn.ended_by != :reaper
         return conn.spec[:tls] == :implicit ? "tls_handshake_failed" : nil if conn.session.nil?
+        return nil unless conn.session.respond_to?(:idle_reason)
 
-        conn.session.idle_reason if conn.session.respond_to?(:idle_reason)
+        conn.session.reaped = true if conn.ended_by == :reaper && conn.session.respond_to?(:reaped=)
+        conn.session.idle_reason
       end
 
       # Flushes a triggered honeypot session's full transcript at teardown (the

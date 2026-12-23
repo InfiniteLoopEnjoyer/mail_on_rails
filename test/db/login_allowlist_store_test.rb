@@ -15,7 +15,7 @@ class LoginAllowlistStoreTest < DbSuite::TestCase
   ABROAD = "203.0.113.50"   # outside it
   ENV_KEYS = %w[MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS
                 MAIL_ON_RAILS_AUTH_AUTO_BAN MAIL_ON_RAILS_AUTH_AUTO_BAN_FAILURES
-                MAIL_ON_RAILS_AUTH_LOG_PASSWORDS].freeze
+                MAIL_ON_RAILS_AUTH_LOG_PASSWORDS MAIL_ON_RAILS_LOGIN_ALLOWLIST_EXEMPT_NETWORKS].freeze
 
   def setup
     super
@@ -117,7 +117,7 @@ class LoginAllowlistStoreTest < DbSuite::TestCase
     assert real[:account_id]
     assert_nil outside[:account_id], "no account behind the material"
     assert outside[:salt_base64], "but the exchange still goes ahead"
-    refute_equal real[:salt_base64], outside[:salt_base64]
+    refute_equal real[:stored_key_base64], outside[:stored_key_base64], "against keys no password opens"
 
     store.record_auth_failure(OWNER, ip: ABROAD, source: "imap", reservation: outside[:reservation])
 
@@ -135,9 +135,28 @@ class LoginAllowlistStoreTest < DbSuite::TestCase
     assert store.scram_credentials("canary@example.test", ip: ABROAD, source: "imap")[:account_id]
   end
 
-  test "local and private peers are never outside" do
-    assert store.authenticate(OWNER, PASSWORD, ip: "172.18.0.1", source: "imap")[:account_id]
+  # L1 (22 Dec): a private address is outside like any other; only the
+  # exempt networks (loopback by default) are let past the list.
+  test "loopback is never outside, but a private address is" do
+    ENV["MAIL_ON_RAILS_AUTH_AUTO_BAN"] = "1"
+
     assert store.authenticate(OWNER, PASSWORD, ip: "::1", source: "imap")[:account_id]
+    assert store.authenticate(OWNER, PASSWORD, ip: "127.0.0.1", source: "imap")[:account_id]
+    %w[10.20.0.1 172.18.0.9 fd00:1::9].each do |ip|
+      assert_nil store.authenticate(OWNER, PASSWORD, ip: ip, source: "imap")[:account_id], ip
+    end
+    assert_equal %w[10.20.0.1 172.18.0.9 fd00:1::9].map { |ip| [ ip, OWNER, "outside_allowlist_right_password" ] }, attempts
+    assert_equal 0, MailOnRails::BannedIp.count, "a local address is still never banned automatically"
+    assert store.scram_credentials(OWNER, ip: "::1", source: "imap")[:account_id]
+    assert_nil store.scram_credentials(OWNER, ip: "10.20.0.1", source: "imap")[:account_id], "SCRAM gets the decoy too"
+  end
+
+  test "a private address logs in once it is listed, as allowed or as exempt" do
+    ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS"] = "198.51.100.0/24, 10.20.0.1"
+    assert store.authenticate(OWNER, PASSWORD, ip: "10.20.0.1", source: "imap")[:account_id]
+
+    ENV["MAIL_ON_RAILS_LOGIN_ALLOWLIST_EXEMPT_NETWORKS"] = "127.0.0.0/8, ::1, 172.18.0.0/16"
+    assert store.authenticate(OWNER, PASSWORD, ip: "172.18.0.9", source: "imap")[:account_id]
   end
 
   test "with no allowlist set, anywhere is fine" do
@@ -151,6 +170,80 @@ class LoginAllowlistStoreTest < DbSuite::TestCase
     ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES"] = "CA"
 
     assert store.authenticate(OWNER, PASSWORD, ip: ABROAD, source: "imap")[:account_id]
+  end
+
+  # L4 (22 Dec): what a SCRAM client sees before proving anything is the
+  # salt and the cost. From outside, a real account used to get the
+  # decoy's - a different salt than from inside, so asking from both
+  # sides told which names exist.
+  test "from outside a real account's SCRAM salt and cost are its own, and the keys are still a decoy" do
+    %w[owner@example.test nobody@example.test].each do |name|
+      inside = store.scram_credentials(name, ip: HOME, source: "imap")
+      outside = store.scram_credentials(name, ip: ABROAD, source: "imap")
+
+      assert_equal inside.slice(:salt_base64, :iterations), outside.slice(:salt_base64, :iterations),
+                   "#{name}: the server-first message is the same from both sides"
+      assert_nil outside[:account_id]
+    end
+
+    inside = store.scram_credentials(OWNER, ip: HOME, source: "imap")
+    outside = store.scram_credentials(OWNER, ip: ABROAD, source: "imap")
+    assert inside[:account_id]
+    refute_equal inside[:stored_key_base64], outside[:stored_key_base64]
+    refute_equal inside[:server_key_base64], outside[:server_key_base64]
+  end
+
+  test "the right password's proof does not verify against what an outsider is handed" do
+    outside = store.scram_credentials(OWNER, ip: ABROAD, source: "imap")
+    inside = store.scram_credentials(OWNER, ip: HOME, source: "imap")
+    # What a client holding the right password computes from the salt it was sent.
+    salted = OpenSSL::KDF.pbkdf2_hmac(PASSWORD, salt: outside[:salt_base64].unpack1("m0"),
+                                      iterations: outside[:iterations], length: 32, hash: "SHA256")
+    client_key = OpenSSL::HMAC.digest("SHA256", salted, "Client Key")
+    auth_message = "n=owner,r=clientnonce,r=clientnonceservernonce,s=#{outside[:salt_base64]},i=#{outside[:iterations]}," \
+                   "c=biws,r=clientnonceservernonce"
+    proof = lambda do |stored_key|
+      MailOnRails::Scram.xor(client_key, MailOnRails::Scram.hmac(stored_key, auth_message))
+    end
+    real_key = inside[:stored_key_base64].unpack1("m0")
+    decoy_key = outside[:stored_key_base64].unpack1("m0")
+
+    assert MailOnRails::Scram.valid_proof?(real_key, auth_message, proof.call(real_key)), "the proof is a right one"
+    assert_not MailOnRails::Scram.valid_proof?(decoy_key, auth_message, proof.call(real_key))
+    assert_not MailOnRails::Scram.valid_proof?(decoy_key, auth_message, proof.call(decoy_key)),
+               "nor does one built on the decoy key itself: the client key is not its preimage"
+  end
+
+  # L2 (22 Dec): countries set, nothing imported, networks set. The
+  # networks are enforced (they used to be switched off with the missing
+  # ranges); a login from elsewhere fails, visibly, and is not banned -
+  # the server cannot tell whether it comes from a listed country.
+  test "while the listed countries have no ranges, the listed networks still decide and nobody is banned for it" do
+    ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES"] = "CA"
+    ENV["MAIL_ON_RAILS_AUTH_AUTO_BAN"] = "1"
+
+    assert store.authenticate(OWNER, PASSWORD, ip: HOME, source: "imap")[:account_id], "a listed network"
+    assert_nil store.authenticate(OWNER, PASSWORD, ip: ABROAD, source: "imap")[:account_id]
+    assert_nil store.scram_credentials(OWNER, ip: "203.0.113.51", source: "imap")[:account_id]
+    store.record_auth_failure(OWNER, ip: "203.0.113.51", source: "imap")
+
+    assert_equal [ [ ABROAD, OWNER, "outside_allowlist_right_password" ], [ "203.0.113.51", OWNER, "outside_allowlist" ] ],
+                 attempts
+    assert_equal 1, MailOnRails::AuthThrottle.ip_failures(ABROAD), "throttled like any failure"
+    assert_equal 0, MailOnRails::BannedIp.count, "but not banned: it may be from a listed country"
+  end
+
+  test "once the ranges are imported, a login from outside is banned again" do
+    ENV["MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES"] = "CA"
+    ENV["MAIL_ON_RAILS_AUTH_AUTO_BAN"] = "1"
+    store.authenticate(OWNER, PASSWORD, ip: ABROAD, source: "imap")
+    assert_equal 0, MailOnRails::BannedIp.count
+
+    MailOnRails::CountryNetwork.create!(country: "CA", cidr: "192.0.2.0/24")
+    fresh = MailOnRails::Store::Base.new # a listener whose allowlist snapshot has been re-read
+    assert fresh.authenticate(OWNER, PASSWORD, ip: "192.0.2.77", source: "imap")[:account_id]
+    assert_nil fresh.authenticate(OWNER, PASSWORD, ip: "203.0.113.60", source: "imap")[:account_id]
+    assert_equal [ "203.0.113.60" ], MailOnRails::BannedIp.pluck(:cidr)
   end
 
   test "an imported country decides" do

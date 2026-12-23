@@ -1,6 +1,9 @@
 require "mail_on_rails/clamav_scanner"
 require "mail_on_rails/rspamd_analyzer"
 require "mail_on_rails/ingress_seal"
+require "mail_on_rails/idn"
+require "mail_on_rails/sender_auth/dmarc"
+require "mail_on_rails/sender_auth/from_header"
 
 # Delivers inbound mail into the INBOX of every local account named in the
 # X-Original-To envelope headers stamped by the in-process SMTP server
@@ -35,6 +38,14 @@ require "mail_on_rails/ingress_seal"
 # files the sender into Junk whatever rspamd scored, an allow delivers to
 # INBOX past a spam score - but not past a DMARC failure, because a
 # trusted From is exactly what a phisher forges.
+#
+# One more thing is compared before any of that: the From domain the edge
+# evaluated (SenderAuth::FromHeader, the DMARC subject) against the From
+# address this mailroom stores and shows (the Mail gem's reading). The two
+# parsers agree on every well-formed header; where they do not, the edge
+# judged one domain and the reader sees another, and no verdict about the
+# first says anything about the second. Such a message is recorded as
+# dmarc=fail (see from_mismatch?).
 module MailOnRails
   class MailroomMailbox < ActionMailbox::Base
     # Raised out of process when no recipient got a copy: Action Mailbox
@@ -140,9 +151,44 @@ module MailOnRails
     # bug is logged, not raised (raising would fail the routing job and
     # re-deliver the message).
     def vacation_reply(account)
-      VacationResponder.deliver_if_due(account, mail, return_path: return_path)
+      VacationResponder.deliver_if_due(account, mail, return_path: return_path,
+                                                      return_path_authentic: return_path_authentic?)
     rescue StandardError => e
       Rails.logger.error "[mail_on_rails] vacation responder failed for #{account.email}: #{e.class}: #{e.message}"
+    end
+
+    # Whether anything vouches for the envelope sender - the address an
+    # auto-reply would go to. MAIL FROM is whatever the client typed: mail
+    # with a third party's address there and a DMARC-passing From of the
+    # sender's own used to get that third party a DKIM-signed reply from
+    # the hosted domain. True for SPF pass (SPF is a statement about
+    # exactly this address's domain and the connecting host); for DMARC
+    # pass when the envelope domain is aligned with the From domain the
+    # pass was about (same organizational domain, and the From is the one
+    # the edge evaluated); and for a local login whose envelope sender is
+    # one of that account's own addresses. No verdict - rspamd off or
+    # unreachable - is no reply.
+    def return_path_authentic?
+      return @return_path_authentic if defined?(@return_path_authentic)
+
+      @return_path_authentic =
+        if authenticated_as
+          submitter = EmailAccount.for_address(authenticated_as.downcase)
+          submitter.present? && EmailAccount.for_address(return_path.to_s.downcase) == submitter
+        else
+          analysis = sender_analysis
+          analysis&.spf == "pass" || (analysis&.dmarc == "pass" && !from_mismatch? && return_path_aligned?)
+        end
+    end
+
+    # DMARC's relaxed alignment between the envelope sender and the stored
+    # From: the same organizational domain.
+    def return_path_aligned?
+      envelope = comparable_domain(return_path.to_s.rpartition("@").last)
+      visible = comparable_domain(from_address.to_s.rpartition("@").last)
+      return false if envelope.empty? || visible.empty?
+
+      MailOnRails::SenderAuth::Dmarc.org_domain(envelope) == MailOnRails::SenderAuth::Dmarc.org_domain(visible)
     end
 
     # The sender domain's BIMI indicator is evaluated because mail from it
@@ -197,8 +243,21 @@ module MailOnRails
     # X-MailOnRails-Auth-Results header is ignored - the edge never stamps one,
     # so it could only be forged. Nil for authenticated submissions (the sender
     # is already trusted) and when rspamd is off or unreachable.
+    #
+    # A From mismatch (from_mismatch?) overrides whatever was computed for
+    # DMARC: the stored string then reads dmarc=fail with the reason, so
+    # everything that asks the stored message - the verified badge
+    # (EmailMessage#sender_verified?), BIMI, the report-reporter gate -
+    # sees the failure without knowing about the comparison. It is
+    # recorded even with rspamd off: the mismatch is this mailroom's own
+    # finding, not rspamd's.
     def auth_results
-      sender_analysis&.auth_results
+      results = sender_analysis&.auth_results
+      return results unless from_mismatch?
+
+      verdicts = results.to_s.split(";").map(&:strip).reject { |part| part.empty? || part.match?(/\Admarc=/i) }
+      verdicts.unshift(MailOnRails::RspamdAnalyzer.authserv_id) if verdicts.empty?
+      (verdicts << EmailMessage::FROM_MISMATCH_VERDICT).join("; ")
     end
 
     # INBOX or Junk for virus-clean mail. The account's sender rule comes
@@ -215,7 +274,10 @@ module MailOnRails
         Rails.logger.info "[mail_on_rails] sender rule: deny #{from_address} for #{account.email}, filing into Junk"
         return account.junk_mailbox
       when :allow
-        if sender_analysis&.dmarc == "fail"
+        if from_mismatch?
+          Rails.logger.warn "[mail_on_rails] sender rule: allow #{from_address} for #{account.email} " \
+                            "ignored - the From header reads differently to the edge's DMARC check"
+        elsif sender_analysis&.dmarc == "fail"
           Rails.logger.warn "[mail_on_rails] sender rule: allow #{from_address} for #{account.email} " \
                             "ignored - message failed DMARC"
         else
@@ -243,6 +305,47 @@ module MailOnRails
       return @from_address if defined?(@from_address)
 
       @from_address = EmailMessage.address_list(EmailMessage.header_field(mail, :from)).first
+    end
+
+    # The second lock on the From header (audit 2026-12-22 M1). The edge's
+    # DMARC check and its single-From gate read the header with
+    # SenderAuth::FromHeader; the address stored, listed, shown and matched
+    # against sender rules is the Mail gem's reading, which also strips
+    # comments inside an angle-addr and decodes RFC 2047 words inside an
+    # addr-spec. "CEO <ceo@=?utf-8?q?bank.test?=>" was a junk domain with
+    # no DMARC record to the first and ceo@bank.test to the second. True
+    # when the edge's reading yields no domain at all, or one that is not
+    # the stored address's domain: the message is then treated as
+    # DMARC-failed for the allow rule, the verified state and BIMI (the
+    # address is still stored - the reader should see what was claimed,
+    # under an "unverified" badge that says why). Never for an
+    # authenticated submission: there the edge matched the From against
+    # the login instead (the MSA alignment check), and no DMARC applies.
+    # Memoized - it is asked per recipient.
+    def from_mismatch?
+      return @from_mismatch if defined?(@from_mismatch)
+
+      @from_mismatch = authenticated_as.nil? && begin
+        evaluated = edge_from_domain
+        evaluated.nil? || comparable_domain(evaluated) != comparable_domain(from_address.to_s.rpartition("@").last)
+      end
+    end
+
+    # The domain the edge's DMARC evaluation was about, nil when it had
+    # none (no From, several, or one FromHeader will not read). The stamp
+    # block on top of the source holds no From line, so this is the same
+    # reading the edge made of the DATA it received.
+    def edge_from_domain
+      MailOnRails::SenderAuth::FromHeader.domain(inbound_email.source)
+    rescue StandardError
+      nil
+    end
+
+    # Case, a trailing root dot and the U-label/A-label spelling of an
+    # internationalized name are the same domain to both parsers.
+    def comparable_domain(domain)
+      text = domain.to_s.dup.force_encoding(Encoding::UTF_8).scrub.strip.downcase.delete_suffix(".")
+      MailOnRails::Idn.to_ascii(text).downcase
     end
 
     # The rspamd analysis for an inbound message - the single gate for every
@@ -354,11 +457,11 @@ module MailOnRails
                         "#{" (#{verdict[:virus]})" if verdict[:virus]}"
     end
 
-    # The Message-ID as deliver_raw stores it (EmailMessage.header_text),
+    # The Message-ID as deliver_raw stores it (EmailMessage.message_id_text),
     # so the dedupe and sweep lookups compare like with like - and never
     # hand the database a control byte the column could not hold.
     def stored_message_id
-      EmailMessage.header_text(EmailMessage.header_field(mail, :message_id))
+      EmailMessage.message_id_text(EmailMessage.header_field(mail, :message_id))
     end
 
     # A clean delivery supersedes review copies of the same message left
@@ -375,7 +478,10 @@ module MailOnRails
       # upgraded the stale copy's verdict before the sender's 451-retry
       # landed; a superseded review copy is swept either way. "infected"
       # copies are never touched - that verdict must not be discarded.
-      swept = mailbox.email_messages.where(message_id: mid, scan_status: %w[unscanned clean]).delete_all
+      # destroy_all, not delete_all: each copy's bytes must come off the
+      # account's used_bytes (and leave its tombstone) like any other
+      # removed message. There are a handful at most - one per 451 retry.
+      swept = mailbox.email_messages.where(message_id: mid, scan_status: %w[unscanned clean]).destroy_all.size
       Rails.logger.info "[mail_on_rails] swept #{swept} stale quarantine copies for #{account.email}" if swept.positive?
     end
 

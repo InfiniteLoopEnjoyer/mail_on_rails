@@ -17,6 +17,11 @@ module MailOnRails
     module NsecProof
       Result = Struct.new(:proof, :status, :closest_encloser, keyword_init: true)
 
+      # The NXNAME pseudo-type (RFC 9824 section 3.1): set in the bitmap
+      # of an NSEC that an online signer synthesizes at a name which does
+      # not exist.
+      NXNAME = 128
+
       module_function
 
       def records(msg)
@@ -131,6 +136,29 @@ module MailOnRails
         return nil if wild.types.include?(qtype) || wild.types.include?("CNAME")
 
         Result.new(proof: :wildcard_no_data, status: :secure, closest_encloser: ce)
+      end
+
+      # RFC 9824 compact denial under rcode NXDOMAIN. An online signer
+      # answers for a nonexistent name with one NSEC at the name itself,
+      # NXNAME in its bitmap; the rcode is NOERROR unless the signer
+      # restores the real one (the RFC's response code restoration), and
+      # then it is NXDOMAIN with the same record - no covering NSEC, no
+      # wildcard proof, so name_error finds nothing to stand on.
+      #
+      # The verdict is no_data's, on purpose. The same NSEC under NOERROR
+      # already is that proof (a matching NSEC with neither qtype nor
+      # CNAME), and the rcode is not signed: whoever can show us this
+      # response with NXDOMAIN could show it with NOERROR. Requiring the
+      # same test and returning the same answer means accepting it here
+      # gives nobody a verdict they could not get before. NXNAME is
+      # required so that an NSEC of a name that exists still cannot
+      # agree with an NXDOMAIN.
+      def compact_name_error(qname, qtype, nsecs)
+        qname = to_name(qname)
+        matching = nsecs.find { |rr| matches?(rr, qname) }
+        return nil unless matching&.types&.include?(Dnsruby::Types.new(NXNAME))
+
+        no_data(qname, qtype, [ matching ])
       end
 
       # RFC 4035 section 5.3.4 (wildcard answer): the RRSIG's Labels field

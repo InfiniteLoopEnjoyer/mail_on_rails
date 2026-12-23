@@ -328,6 +328,354 @@ class IdleReportTest < Minitest::Test
   end
 end
 
+# M9 (22 Dec): the implicit-TLS handshake has one deadline for the whole
+# exchange. The socket's read timeout is per read, so a peer sending its
+# ClientHello a byte at a time, each inside that timeout, used to hold its
+# thread and its connection slot until the session lifetime ran out.
+class HandshakeDeadlineTest < Minitest::Test
+  HANDSHAKE = 0.6
+
+  class Store
+    attr_reader :closed, :logged
+
+    def initialize
+      @closed = Queue.new
+      @logged = Queue.new
+    end
+
+    def log(_level, message) = @logged << message
+    def banned_cidrs = []
+    def record_closed_connection(info) = @closed << info
+  end
+
+  class Session
+    def initialize(socket, _store, _spec, _ctx)
+      @socket = socket
+    end
+
+    def run
+      @socket.write("220 hello\r\n")
+      @socket.gets
+    end
+
+    def live_info = {}
+  end
+
+  class Server < MailOnRails::Netserv::Server
+    MAX_CONNECTIONS = 1
+    OPS_SYNC_INTERVAL = 60
+    # Out of the way: these tests are about the deadline, the first line.
+    HANDSHAKE_REAP_MARGIN = 60
+
+    def protocol_name = "TEST"
+    def busy_line = "421 busy"
+    def listener_label(spec) = "test:#{spec[:port]}"
+    def session_class = Session
+  end
+
+  class ReapingServer < Server
+    HANDSHAKE_REAP_MARGIN = 0.2
+  end
+
+  PEMS = MailOnRails::Netserv::Tls.generate_self_signed([ "localhost" ])
+
+  def setup
+    @store = Store.new
+    @listener = TCPServer.new("127.0.0.1", 0)
+    @port = @listener.local_address.ip_port
+  end
+
+  def run_server(klass = Server)
+    @server = klass.new(@store, [ { tcp_server: @listener, port: @port, host: "127.0.0.1", tls: :implicit,
+                                    handshake_timeout: HANDSHAKE } ], PEMS)
+    @thread = Thread.new { @server.run }
+    assert @server.wait_ready(5), "the listener must come up"
+  end
+
+  def teardown
+    @server&.shutdown(drain: 1)
+    @thread&.join(2)
+    @listener.close unless @listener.closed?
+  end
+
+  def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  # The first bytes of a TLS 1.2 ClientHello record that announces more
+  # than is ever sent.
+  HELLO_START = [ 0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03 ].pack("C*") + ("\0" * 64)
+
+  # Sends one byte every +gap+ seconds until the server closes the
+  # connection; returns how long that took (nil when it never did).
+  def trickle(client, gap:, give_up:)
+    started = monotonic
+    HELLO_START.each_byte do |byte|
+      return monotonic - started if client.wait_readable(gap) && client.read_nonblock(1, exception: false).nil?
+      return nil if monotonic - started > give_up
+
+      client.write(byte.chr)
+    end
+    nil
+  rescue Errno::ECONNRESET, Errno::EPIPE
+    monotonic - started
+  end
+
+  test "a ClientHello trickled inside the read timeout is cut off at the handshake deadline" do
+    run_server
+    client = TCPSocket.new("127.0.0.1", @port)
+    took = trickle(client, gap: HANDSHAKE / 3, give_up: HANDSHAKE * 8)
+
+    assert took, "the server never closed a connection that trickled for #{HANDSHAKE * 8}s"
+    assert_operator took, :<, HANDSHAKE * 3, "closed at the deadline, not at some later bound"
+    info = Timeout.timeout(5) { @store.closed.pop }
+    assert_equal "tls_handshake_failed", info[:idle]
+    Timeout.timeout(5) { sleep 0.01 until @server.connections.empty? }
+  ensure
+    client&.close
+  end
+
+  test "the slot is free again after the deadline, and a real handshake still completes" do
+    run_server
+    held = TCPSocket.new("127.0.0.1", @port)
+    held.write(HELLO_START[0, 4])
+    Timeout.timeout(5) { @store.closed.pop }
+
+    tcp = TCPSocket.new("127.0.0.1", @port)
+    ctx = OpenSSL::SSL::SSLContext.new
+    ctx.verify_mode = OpenSSL::SSL::VERIFY_NONE
+    ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
+    ssl.connect
+    assert_equal "220 hello\r\n", Timeout.timeout(5) { ssl.gets }
+  ensure
+    held&.close
+    ssl&.close
+    tcp&.close
+  end
+
+  test "Tls.accept takes a socket's own timeout as the total when given none" do
+    server_side, client = UNIXSocket.pair
+    server_side.timeout = HANDSHAKE
+    ctx = MailOnRails::Netserv::Tls.context(PEMS)
+    feeder = Thread.new { trickle(client, gap: HANDSHAKE / 3, give_up: HANDSHAKE * 8) }
+    started = monotonic
+
+    assert_raises(IO::TimeoutError) { MailOnRails::Netserv::Tls.accept(server_side, ctx) }
+    assert_operator monotonic - started, :<, HANDSHAKE * 3
+  ensure
+    server_side&.close
+    feeder&.join(HANDSHAKE * 9)
+    client&.close
+  end
+
+  test "the reaper closes a connection whose handshake never returns" do
+    run_server(ReapingServer)
+    stuck = Queue.new
+    original = MailOnRails::Netserv::Tls.method(:accept)
+    MailOnRails::Netserv::Tls.define_singleton_method(:accept) do |raw, _ctx, **|
+      stuck << true
+      raw.timeout = nil
+      raw.read(1) # a handshake that ignores its deadline
+      raise IOError, "closed"
+    end
+    client = TCPSocket.new("127.0.0.1", @port)
+    Timeout.timeout(5) { stuck.pop }
+
+    info = Timeout.timeout(HANDSHAKE * 8 + 5) { @store.closed.pop }
+    assert_equal "tls_handshake_failed", info[:idle]
+    assert_operator info[:duration_seconds], :>=, HANDSHAKE
+    lines = Array.new(@store.logged.size) { @store.logged.pop }
+    assert(lines.any? { |line| line.include?("TLS handshake never finished") }, lines.inspect)
+  ensure
+    MailOnRails::Netserv::Tls.define_singleton_method(:accept, original) if original
+    client&.close
+  end
+end
+
+# M6 (22 Dec): the connection cap keeps a share for sources that have
+# logged in here. Ten strangers' addresses at the per-address cap used to
+# hold every slot; the owner's client got the busy line.
+class ReservedSlotsTest < Minitest::Test
+  OWNER_HOME = "198.51.100.7"
+
+  class Store
+    def log(_level, _message) = nil
+    def banned_cidrs = []
+    def known_sources = { logins: [ OWNER_HOME ], deliveries: [] }
+  end
+
+  # Greets and holds the connection until the peer or the server ends it.
+  class HoldingSession
+    def initialize(socket, _store, _spec, _ctx)
+      @socket = socket
+    end
+
+    def run
+      @socket.write("220 hello\r\n")
+      @socket.gets
+    end
+
+    def live_info = {}
+  end
+
+  class Server < MailOnRails::Netserv::Server
+    MAX_CONNECTIONS = 20
+    MAX_CONNECTIONS_PER_IP = 10
+    OPS_SYNC_INTERVAL = 60
+
+    # Every test peer is 127.0.0.1; the addresses the accept path sees
+    # are scripted instead, one per connection in order.
+    attr_reader :peers
+
+    def initialize(*)
+      super
+      @peers = Queue.new
+    end
+
+    def conn_reserve_percent = 20
+    def max_connections_per_unknown_ip = 2
+    def protocol_name = "TEST"
+    def busy_line = "421 busy"
+    def listener_label(spec) = "test:#{spec[:port]}"
+    def session_class = HoldingSession
+
+    private
+
+    def peer_ip(_socket, _addr = nil) = @peers.pop
+  end
+
+  def setup
+    @listener = TCPServer.new("127.0.0.1", 0)
+    @port = @listener.local_address.ip_port
+    @server = Server.new(Store.new, [ { tcp_server: @listener, port: @port, host: "127.0.0.1" } ], nil)
+    @thread = Thread.new { @server.run }
+    assert @server.wait_ready(5), "the listener must come up"
+    @clients = []
+  end
+
+  def teardown
+    @clients.each { |client| client.close rescue nil }
+    @server&.shutdown(drain: 1)
+    @thread&.join(2)
+    @listener.close unless @listener.closed?
+  end
+
+  # Connects as +ip+ and returns the first line the server sends.
+  def connect_as(ip)
+    @server.peers << ip
+    client = TCPSocket.new("127.0.0.1", @port)
+    client.timeout = 5
+    @clients << client
+    client.gets
+  end
+
+  test "strangers at their per-address cap cannot take the slots kept for a source that logged in" do
+    greetings = 10.times.flat_map { |i| Array.new(3) { connect_as("203.0.113.#{i + 1}") } }
+
+    assert_equal 16, greetings.count("220 hello\r\n"), "sixteen of twenty slots are the strangers' to share"
+    assert_equal 14, greetings.count("421 busy\r\n")
+    10.times do |i|
+      assert_equal [ "220 hello\r\n", "220 hello\r\n", "421 busy\r\n" ], greetings[i * 3, 3], "stranger #{i + 1}" if i < 8
+    end
+    assert_equal "421 busy\r\n", connect_as("203.0.113.200"), "an eleventh stranger finds no shared slot"
+    assert_equal "220 hello\r\n", connect_as(OWNER_HOME), "the owner still gets a banner"
+    assert_equal 17, @server.connections.size
+  end
+end
+
+# What the reaper tells a session before the idle accounting asks it: a
+# peer that held a connection until our own bound ended it is the case
+# the held_* idle reasons exist for, and only the server knows it was the
+# reaper and not the peer that closed the socket.
+class ReapedIdleReportTest < Minitest::Test
+  class Store
+    attr_reader :closed
+
+    def initialize = @closed = Queue.new
+    def log(_level, _message) = nil
+    def banned_cidrs = []
+    def record_closed_connection(info) = @closed << info
+  end
+
+  # A session that sent MAIL FROM and then sat there.
+  class HeldSession
+    attr_writer :reaped
+
+    def initialize(socket, _store, _spec, _ctx)
+      @socket = socket
+    end
+
+    def run
+      @socket.write("220 hello\r\n")
+      @socket.gets
+    end
+
+    def live_info = {}
+    def idle_reason = @reaped ? "held_after_mail_from" : nil
+  end
+
+  class Server < MailOnRails::Netserv::Server
+    MAX_CONNECTIONS = 4
+    OPS_SYNC_INTERVAL = 60
+
+    def protocol_name = "TEST"
+    def busy_line = "421 busy"
+    def listener_label(spec) = "test:#{spec[:port]}"
+    def session_class = HeldSession
+  end
+
+  def setup
+    @store = Store.new
+    @listener = TCPServer.new("127.0.0.1", 0)
+    @port = @listener.local_address.ip_port
+  end
+
+  def teardown
+    @server&.shutdown(drain: 1)
+    @thread&.join(2)
+    @listener.close unless @listener.closed?
+  end
+
+  def run_server(lifetime)
+    @server = Server.new(@store, [ { tcp_server: @listener, port: @port, host: "127.0.0.1",
+                                     session_lifetime: lifetime } ], nil)
+    @thread = Thread.new { @server.run }
+    assert @server.wait_ready(5), "the listener must come up"
+  end
+
+  def connect
+    client = TCPSocket.new("127.0.0.1", @port)
+    client.timeout = 5
+    client.gets
+    client
+  end
+
+  test "a connection the reaper closed is reported with what the session says, told it was reaped" do
+    run_server(0.3)
+    client = connect
+
+    assert_equal "held_after_mail_from", Timeout.timeout(5) { @store.closed.pop }[:idle]
+  ensure
+    client&.close
+  end
+
+  test "the same session is not idle when the peer leaves on its own" do
+    run_server(30)
+    connect.close
+
+    refute Timeout.timeout(5) { @store.closed.pop }.key?(:idle)
+  end
+
+  test "a kick or a shutdown still leaves no mark" do
+    run_server(30)
+    client = connect
+    Timeout.timeout(5) { sleep 0.01 until @server.connections.any? }
+
+    assert_equal 1, @server.kick { |_ip| true }
+    refute Timeout.timeout(5) { @store.closed.pop }.key?(:idle)
+  ensure
+    client&.close
+  end
+end
+
 # Server#kick: the caller's matcher (the ban-list lookup OpsSync runs for
 # every live session, every tick) must not run while the lifecycle lock is
 # held - every accept and every teardown waits on that lock.

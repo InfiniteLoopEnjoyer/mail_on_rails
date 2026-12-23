@@ -23,7 +23,9 @@ class LearnSpamJobTest < DbSuite::TestCase
   end
 
   def spam_message
-    @spam_message ||= MailOnRails::EmailMessage.deliver_raw(account.junk_mailbox, RAW)
+    # With a verdict on the row, as the mailroom files it.
+    @spam_message ||= MailOnRails::EmailMessage.deliver_raw(account.junk_mailbox, RAW, spam_score: 9.5,
+                                                            spam_threshold: 6.0, spam_action: "add header")
   end
 
   def enqueued

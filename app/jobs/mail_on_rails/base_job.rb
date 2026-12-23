@@ -6,25 +6,39 @@ module MailOnRails
   class BaseJob < ActiveJob::Base
     private
 
-    # True when an inbound report (fbl@/dmarc@/tls-rpt@) may be acted on:
-    # its From: domain must be DMARC-aligned (so it isn't spoofed) AND
-    # appear on report_reporter_allowlist. Anyone can pass DMARC for their
-    # own domain, so a bare DMARC pass is not proof of a real reporter -
-    # the allowlist names which domains we believe (audit H1). Suffix
-    # match, so "google.com" also trusts "noreply.google.com". Reason is
-    # returned for the caller's log line; nil means trusted.
+    # Decides whether an inbound report (fbl@/dmarc@/tls-rpt@) may be
+    # acted on: its From: must be DMARC-aligned (so it isn't spoofed) AND
+    # match an entry of report_reporter_allowlist. Anyone can pass DMARC
+    # for their own domain, so a bare DMARC pass is not proof of a real
+    # reporter - the allowlist names whom we believe (audit H1).
+    #
+    # An entry is one of two things:
+    #
+    #   local@domain - that exact From: address and no other. The only
+    #                  honest way to name a reporter that sends from a
+    #                  mailbox provider's own domain (Microsoft's JMRP
+    #                  comes from staff@hotmail.com): listing hotmail.com
+    #                  as a domain trusted everyone with a free mailbox
+    #                  there, whose ordinary mail passes DMARC too.
+    #   domain       - any address at the domain or below it, so
+    #                  "google.com" also trusts "noreply.google.com". For
+    #                  domains nobody outside the provider can send from.
+    #
+    # Returns the reason for the caller's log line; nil means trusted.
     def report_reporter_untrusted_reason(email_message)
       return "report itself did not pass DMARC" unless email_message.auth_result("dmarc") == "pass"
 
-      domain = email_message.from_address.to_s.split("@").last.to_s.downcase.strip
+      address = email_message.from_address.to_s.downcase.strip
+      domain = address.split("@").last.to_s
       return "no From: domain" if domain.empty?
 
-      allowlist = MailOnRails::Settings[:report_reporter_allowlist]
-      trusted = allowlist.any? do |entry|
+      trusted = MailOnRails::Settings[:report_reporter_allowlist].any? do |entry|
         entry = entry.to_s.downcase.strip.delete_prefix("@")
-        entry.present? && (domain == entry || domain.end_with?(".#{entry}"))
+        next false if entry.empty?
+
+        entry.include?("@") ? address == entry : (domain == entry || domain.end_with?(".#{entry}"))
       end
-      trusted ? nil : "#{domain} is not on report_reporter_allowlist"
+      trusted ? nil : "#{address} is not on report_reporter_allowlist"
     end
   end
 end

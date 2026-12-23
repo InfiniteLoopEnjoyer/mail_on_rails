@@ -18,7 +18,8 @@ require "mail_on_rails/netserv/ip"
 #     time would let the name answer "public" to the check and "10.0.0.1"
 #     to the socket;
 #   - the body is streamed and abandoned the moment it passes the logo
-#     ceiling, and the whole exchange has a deadline;
+#     ceiling, the header block has a ceiling of its own (HttpReadCap),
+#     and the whole exchange has a deadline;
 #   - a redirect is a new URL: validated, vetted and pinned from scratch.
 module MailOnRails
   class BimiFetcher
@@ -89,6 +90,9 @@ module MailOnRails
       # identity: the cap below must count the bytes we keep, not a
       # compressed stream net/http would inflate for us.
       headers = { "User-Agent" => "mail_on_rails BIMI fetcher", "Accept-Encoding" => "identity" }
+      # read_capped only counts the body; the status line and headers are
+      # read by Net::HTTP with no limit of its own.
+      HttpReadCap.apply(http, BimiSvg::MAX_BYTES + HttpReadCap::HEADER_BYTES)
       Timeout.timeout(DEADLINE) do
         http.request_get(uri.request_uri, headers) do |response|
           case response

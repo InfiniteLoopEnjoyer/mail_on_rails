@@ -57,12 +57,48 @@ module MailOnRails
     after_create :create_default_mailboxes
 
     # -- storage quota -----------------------------------------------------------
-    # quota_bytes nil = unlimited. used_bytes is maintained incrementally by
-    # EmailMessage's create/destroy callbacks (backfilled by migration); it
-    # can drift only if a process dies between the message write and the
-    # counter bump, and a console re-sum trues it up.
+    # quota_bytes nil = unlimited. used_bytes is maintained incrementally:
+    # EmailMessage's create/destroy callbacks add and release each
+    # message's size, and Mailbox releases a deleted folder's messages in
+    # one step (its delete_all skips their callbacks). The counter and the
+    # rows change in one transaction, so it does not drift on its own;
+    # recount_used_bytes! re-sums an account whose counter predates a fix
+    # to that bookkeeping.
 
     validates :quota_bytes, numericality: { greater_than: 0 }, allow_nil: true
+
+    # Gives +bytes+ back to an account's used_bytes in one atomic UPDATE,
+    # never below zero: a counter that went negative would read as free
+    # space the account does not have.
+    def self.release_bytes(account_id, bytes)
+      bytes = bytes.to_i
+      return 0 unless bytes.positive?
+
+      where(id: account_id).update_all(
+        [ "used_bytes = CASE WHEN used_bytes > :bytes THEN used_bytes - :bytes ELSE 0 END", { bytes: bytes } ]
+      )
+    end
+
+    # Sets used_bytes to what the account really stores (the sum of its
+    # messages' sizes), under the account lock so a delivery cannot land
+    # between the sum and the write. Returns the corrected total.
+    def recount_used_bytes!
+      with_lock do
+        actual = EmailMessage.joins(:mailbox).where(Mailbox.table_name => { email_account_id: id }).sum(:size)
+        update_columns(used_bytes: actual)
+        actual
+      end
+    end
+
+    # The one-off repair for counters that drifted before the accounting
+    # was tied to rows really deleted: recounts every account and returns
+    # how many were wrong.
+    def self.recount_used_bytes!
+      find_each.count do |account|
+        before = account.used_bytes
+        account.recount_used_bytes! != before
+      end
+    end
 
     def quota_exceeded_by?(bytes)
       quota_bytes.present? && used_bytes + bytes > quota_bytes

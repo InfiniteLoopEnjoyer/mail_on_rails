@@ -49,6 +49,76 @@ class EnvValidationTest < Minitest::Test
     assert_equal 7, Settings[:honeypot_collateral_days]
   end
 
+  # L7 (22 Dec): the three integers whose zero is not an "off".
+  test "a zero attempt-log allowance or retention, or honeypot retention, is refused in every tier" do
+    { "MAIL_ON_RAILS_AUTH_LOG_MAX_ROWS_PER_IP" => :auth_log_max_rows_per_ip,
+      "MAIL_ON_RAILS_AUTH_LOG_RETENTION_DAYS" => :auth_log_retention_days,
+      "MAIL_ON_RAILS_HONEYPOT_RETENTION_DAYS" => :honeypot_retention_days }.each do |variable, name|
+      default = Settings.definition(name).default
+      with_env(variable => "0") do
+        error = assert_raises(MailOnRails::Netserv::Config::Error) { Settings[name] }
+        assert_match(/#{variable} must be >= 1/, error.message)
+        assert_raises(MailOnRails::Netserv::Config::Error) { Settings.validate_env! }
+      end
+      assert_raises(ArgumentError) { Settings.definition(name).coerce("0") }
+      assert_equal default, Settings[name], "#{name}: the default is untouched"
+    end
+  end
+
+  test "a zero connection-log allowance stays legal: counters only" do
+    with_env("MAIL_ON_RAILS_CONN_LOG_MAX_ROWS_PER_IP" => "0") do
+      assert_equal 0, Settings[:conn_log_max_rows_per_ip]
+      assert Settings.validate_env!
+    end
+    assert_match(/0 keeps counters only/, Settings.definition(:conn_log_max_rows_per_ip).desc)
+  end
+
+  # L7 (22 Dec): list settings from ENV are held to their rule like every
+  # other tier, and the address lists have one. An entry the readers
+  # would skip left the list silently shorter than what was written.
+  test "an env list that fails its setting's rule is refused at boot, naming the variable" do
+    {
+      "MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES" => [ :login_allowed_countries, "Canada" ],
+      "MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS" => [ :login_allowed_networks, "198.51.100.10/33" ],
+      "MAIL_ON_RAILS_LOGIN_ALLOWLIST_EXEMPT_NETWORKS" => [ :login_allowlist_exempt_networks, "127.0.0.0/8, localhost" ],
+      "MAIL_ON_RAILS_HONEYPOT_ALLOWLIST" => [ :honeypot_allowlist, "10.20.0.1/33,garbage" ]
+    }.each do |variable, (name, value)|
+      with_env(variable => value) do
+        error = assert_raises(ArgumentError) { Settings[name] }
+        assert_match(/\A#{variable} must be /, error.message)
+        boot = assert_raises(MailOnRails::Netserv::Config::Error) { Settings.validate_env! }
+        assert_match(/#{variable}/, boot.message)
+      end
+    end
+  end
+
+  test "well-formed env lists are read as before" do
+    with_env("MAIL_ON_RAILS_LOGIN_ALLOWED_COUNTRIES" => "ca, US",
+             "MAIL_ON_RAILS_LOGIN_ALLOWED_NETWORKS" => "198.51.100.10 2001:db8:5::/48",
+             "MAIL_ON_RAILS_HONEYPOT_ALLOWLIST" => "10.20.0.1,2001:db8:9::/64") do
+      assert_equal %w[ca US], Settings[:login_allowed_countries]
+      assert_equal %w[198.51.100.10 2001:db8:5::/48], Settings[:login_allowed_networks]
+      assert_equal %w[10.20.0.1 2001:db8:9::/64], Settings[:honeypot_allowlist]
+      assert Settings.validate_env!
+    end
+    assert_equal %w[127.0.0.0/8 ::1], Settings[:login_allowlist_exempt_networks]
+  end
+
+  test "the address lists are validated in the written tiers too" do
+    %i[honeypot_allowlist login_allowed_networks login_allowlist_exempt_networks].each do |name|
+      error = assert_raises(ArgumentError) { Settings.definition(name).coerce("10.20.0.1/33,garbage") }
+      assert_match(/must be IP addresses or CIDR ranges, got 10.20.0.1\/33/, error.message)
+      assert_raises(ArgumentError) { Settings.overrides = { name => [ "not-a-network" ] } }
+      assert_equal %w[10.20.0.1 2001:db8::/32], Settings.definition(name).coerce("10.20.0.1, 2001:db8::/32")
+    end
+  end
+
+  test "an unusable database row for an address list falls back to the boot value" do
+    Settings.store = -> { { "honeypot_allowlist" => "10.20.0.1/33" } }
+
+    assert_equal [], Settings[:honeypot_allowlist]
+  end
+
   # -- strings and addresses from ENV -----------------------------------
 
   test "an env string that fails its setting's rule is refused, naming the variable" do

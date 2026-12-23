@@ -8,6 +8,8 @@
 # DROP is deliberately narrow - it will not list a random botnet member
 # brute-forcing IMAP; those still get banned by hand from the auth
 # attempts page.
+require "mail_on_rails/netserv/ip"
+
 module MailOnRails
   class SpamhausDrop
     class FetchError < StandardError; end
@@ -22,6 +24,17 @@ module MailOnRails
     # without letting a hostile or misbehaving endpoint stream unbounded
     # bytes into the refresh job's memory.
     MAX_BODY_BYTES = 10 * 1024 * 1024
+
+    # The broadest netblock believed from the file. DROP rows skip
+    # BannedIp's own breadth floor (Spamhaus lists what it lists), every
+    # listener and the web sign-in enforce them, and no page removes
+    # them - so one line reading 0.0.0.0/0 would close the server to the
+    # world until someone opened a console. A /8 is the largest block
+    # the IPv4 registries ever handed out; a /19 is the largest IPv6
+    # allocation to a single network operator. DROP's own entries are
+    # far narrower than either.
+    MIN_IPV4_PREFIX = 8
+    MIN_IPV6_PREFIX = 19
 
     # (injectable for tests, DnsPublisher-style)
     DEFAULT_FETCH = ->(url) { fetch_capped(url) }
@@ -87,18 +100,54 @@ module MailOnRails
     # listed netblock plus copyright/timestamp metadata lines without a
     # cidr key. Entries are canonicalized so they can never collide with a
     # differently-written manual row.
+    #
+    # The file is not believed for everything it says. An entry is left
+    # out, with a line in the log, when it is broader than a DROP entry
+    # can be (MIN_IPV4_PREFIX / MIN_IPV6_PREFIX), when it takes in local
+    # address space (the listeners' own network), or when it overlaps a
+    # network the operator named: login_allowed_networks and the
+    # honeypot allowlist. The rest of the file is still imported.
     def self.parse(body, url)
+      named = protected_networks
       body.each_line.filter_map do |line|
         cidr = JSON.parse(line)["cidr"] rescue nil
         next if cidr.blank?
 
         begin
-          BannedIp.canonicalize(cidr)
+          canonical = BannedIp.canonicalize(cidr)
         rescue IPAddr::Error
           Rails.logger.warn("[mail_on_rails] unparseable DROP entry #{cidr.inspect} from #{url}")
-          nil
+          next
         end
+        if (why = refusal(IPAddr.new(canonical), named))
+          MailOnRails.logger.warn("[mail_on_rails] DROP entry #{canonical} from #{url} not imported: #{why}")
+          next
+        end
+        canonical
       end
+    end
+
+    # Why a DROP entry must not become a ban, or nil when it may.
+    def self.refusal(net, named)
+      min = net.ipv4? ? MIN_IPV4_PREFIX : MIN_IPV6_PREFIX
+      return "broader than /#{min}" if net.prefix < min
+      return "it takes in local address space" if Netserv::LOCAL.any? { |local| overlap?(local, net) }
+
+      hit = named.find { |allowed| overlap?(allowed, net) }
+      "it overlaps #{hit}/#{hit.prefix}, which login_allowed_networks or the honeypot allowlist names" if hit
+    end
+
+    def self.protected_networks
+      listed = MailOnRails::Settings[:login_allowed_networks].filter_map do |cidr|
+        IPAddr.new(cidr.to_s)
+      rescue IPAddr::Error
+        nil
+      end
+      listed + HoneypotEvent.allowlist_networks
+    end
+
+    def self.overlap?(a, b)
+      a.ipv4? == b.ipv4? && (a.include?(b) || b.include?(a))
     end
   end
 end

@@ -22,8 +22,11 @@ class JunkFeedbackTest < DbSuite::TestCase
   def junk = account.junk_mailbox
   def trash = account.trash_mailbox
 
+  # As the mailroom files it, with rspamd's verdict on the row: only such
+  # a message may train the classifier (l29_learn_provenance_test covers
+  # the ones that may not).
   def deliver(mailbox, raw = RAW)
-    MailOnRails::EmailMessage.deliver_raw(mailbox, raw)
+    MailOnRails::EmailMessage.deliver_raw(mailbox, raw, spam_score: 1.5, spam_threshold: 6.0, spam_action: "no action")
   end
 
   def enqueued

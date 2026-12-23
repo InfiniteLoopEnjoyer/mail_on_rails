@@ -139,6 +139,11 @@ module MailOnRails
     end
 
     def unzip
+      # Asked of the archive's own trailer first: open_buffer parses the
+      # whole central directory before the check below can run.
+      declared = ZipDirectory.entry_count(@bytes)
+      return nil if declared.nil? || declared > MAX_ZIP_ENTRIES
+
       Zip::File.open_buffer(StringIO.new(@bytes)) do |zip|
         return nil if zip.entries.size > MAX_ZIP_ENTRIES
 

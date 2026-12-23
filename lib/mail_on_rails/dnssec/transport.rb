@@ -56,19 +56,30 @@ module MailOnRails
       # embedded DNS SERVFAILs some DNSSEC queries (large NSEC3 denials)
       # that the public fallbacks resolve fine, and accepting its rcode
       # as the final word turned deliverable mail into 22-hour retry
-      # deaths. So does a server whose reply cannot be decoded.
-      def query(name, type)
+      # deaths. So does a server whose reply cannot be decoded, and one
+      # whose TCP reply is cut short or is not an answer to the query.
+      #
+      # +deadline+ is a monotonic clock reading the query must not outlast
+      # (the resolver passes the end of its time budget). Without one,
+      # each exchange is still held to the timeout as a whole.
+      def query(name, type, deadline: nil)
         request = build_query(name, type)
         payload = request.encode
         errors = []
         (@nameservers + @fallbacks).each do |server|
-          reply = udp_exchange(server, payload, request)
-          reply = tcp_exchange(server, payload, request) if reply.equal?(:truncated)
-          next if reply.nil?
+          if deadline && monotonic >= deadline
+            errors << "out of time before #{server}"
+            break
+          end
+
+          reply = udp_exchange(server, payload, request, window(deadline))
+          reply = tcp_exchange(server, payload, request, window(deadline)) if reply.equal?(:truncated)
           rcode = reply.rcode
           return reply if rcode == Dnsruby::RCode.NOERROR || rcode == Dnsruby::RCode.NXDOMAIN
 
           errors << "#{server}: #{rcode}"
+        rescue TempError => e
+          errors << "#{server}: #{e.message}"
         rescue IO::TimeoutError, SystemCallError, SocketError, Dnsruby::DecodeError => e
           errors << "#{server}: #{e.class}"
         end
@@ -87,18 +98,42 @@ module MailOnRails
         msg
       end
 
-      # The reply, :truncated when it must be re-asked over TCP, or nil
-      # when nothing that answers the query arrived.
-      def udp_exchange(server, payload, request)
+      def monotonic
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
+      # When one exchange with one server must be over: the timeout from
+      # now, or the query's deadline if that comes first. A clock reading,
+      # not a per-read allowance - a socket timeout restarts with every
+      # read, and a reply dripped a byte at a time just inside it kept a
+      # thread for days.
+      def window(deadline)
+        stop = monotonic + @timeout
+        deadline && deadline < stop ? deadline : stop
+      end
+
+      # Arms +socket+ with what is left of the window before a blocking
+      # call; nothing left is the timeout itself.
+      def arm(socket, stop)
+        left = stop - monotonic
+        raise IO::TimeoutError, "DNS exchange timed out" unless left.positive?
+
+        socket.timeout = left
+      end
+
+      # The reply, or :truncated when it must be re-asked over TCP. Reads
+      # until the window closes (IO::TimeoutError): a datagram that is not
+      # a response to this query (id and QR bit, read off the header
+      # before anything else is parsed; then the question) is a stray or
+      # spoofed one, and counting those out - four used to end the
+      # exchange - let anyone who can send to the port fail the server
+      # with four datagrams, ahead of the real reply.
+      def udp_exchange(server, payload, request, stop)
         socket = UDPSocket.new(Addrinfo.ip(server).afamily)
-        socket.timeout = @timeout
         socket.connect(server, @port)
         socket.send(payload, 0)
-        # A few tries: a datagram that is not a response to this query
-        # (id and QR bit, read off the header before anything else is
-        # parsed; then the question) is a stray/spoofed one, not the
-        # reply. Bounded so a flood can't spin this thread forever.
-        4.times do
+        loop do
+          arm(socket, stop)
           data = socket.recv(UDP_SIZE * 4)
           next unless Wire.response_to?(data, request.header.id)
           # A truncated reply is not worth decoding: all it triggers is
@@ -112,19 +147,19 @@ module MailOnRails
           raise Dnsruby::DecodeError, "undecodable reply" if reply.nil?
           return reply if answers?(reply, request)
         end
-        nil
       ensure
         socket&.close
       end
 
-      def tcp_exchange(server, payload, request)
-        Socket.tcp(server, @port, connect_timeout: @timeout) do |socket|
-          socket.timeout = @timeout
-          socket.write([ payload.bytesize ].pack("n") + payload)
-          length = socket.read(2)&.unpack1("n")
-          raise TempError, "DNS TCP reply truncated from #{server}" if length.nil?
+      def tcp_exchange(server, payload, request, stop)
+        left = stop - monotonic
+        raise IO::TimeoutError, "DNS exchange timed out" unless left.positive?
 
-          data = socket.read(length).to_s
+        Socket.tcp(server, @port, connect_timeout: left) do |socket|
+          arm(socket, stop)
+          socket.write([ payload.bytesize ].pack("n") + payload)
+          length = read_exactly(socket, 2, stop, server).unpack1("n")
+          data = read_exactly(socket, length, stop, server)
           raise TempError, "DNS TCP reply id mismatch from #{server}" unless Wire.response_to?(data, request.header.id)
 
           reply = decode(data)
@@ -133,6 +168,19 @@ module MailOnRails
 
           reply
         end
+      end
+
+      # +length+ octets off +socket+, every read armed with what is left
+      # of the window.
+      def read_exactly(socket, length, stop, server)
+        data = +"".b
+        while data.bytesize < length
+          arm(socket, stop)
+          data << socket.readpartial(length - data.bytesize)
+        end
+        data
+      rescue EOFError
+        raise TempError, "DNS TCP reply truncated from #{server}"
       end
 
       # A 16-bit id is guessable at line rate (RFC 5452 section 9): the
